@@ -1,0 +1,12 @@
+[Unit]
+Description=Aplica el perfil de luces al iniciar sesión
+After=graphical-session.target
+ConditionPathExists=%h/.config/OpenRGB/profiles/al-encender.json
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 5
+ExecStart=/usr/bin/openrgb --noautoconnect --profile al-encender
+
+[Install]
+WantedBy=graphical-session.target

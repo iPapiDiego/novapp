@@ -1,0 +1,902 @@
+#!/usr/bin/python3 -I
+# Audio — panel moderno de audio para KDE/PipeWire.
+#  · Resumen: audífonos y micrófono con analizador de espectro y medidores de nivel EN VIVO, volumen y dispositivo.
+#  · Calidad: bits y frecuencia (de tu salida y tu micrófono predeterminados), calidad de remuestreo.
+#  · Latencia: tamaño de búfer con escala visual.   · Estado: todo lo que suena o graba ahora mismo.
+# Escribe reglas de WirePlumber/PipeWire y reinicia el audio cuando hace falta (~2 s de corte).
+import json, math, os, re, subprocess, sys, time
+import numpy as np
+from PySide6.QtCore import Qt, QTimer, QProcess, QObject, Signal, QRectF, QPointF
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QIcon
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
+                               QGridLayout, QComboBox, QSlider, QStackedWidget, QButtonGroup, QScrollArea,
+                               QSizePolicy)
+
+H = os.path.expanduser("~")
+WP = f"{H}/.config/wireplumber/wireplumber.conf.d"
+PW = f"{H}/.config/pipewire/pipewire.conf.d"
+PWP = f"{H}/.config/pipewire/pipewire-pulse.conf.d"
+LOGO = f"{H}/.local/share/icons/hicolor/scalable/apps/cachy-audio.svg"
+DEVS = {}                      # se rellena al abrir con tus dispositivos predeterminados
+FMT = {16: "S16LE", 24: "S24LE", 32: "S32LE"}
+NOTAS = {44100: "calidad CD, Spotify", 48000: "juegos, video, Discord", 96000: "alta resolución",
+         192000: "alta resolución+", 384000: "muy alta"}
+REMUESTREO = [(4, "Rápida"), (8, "Equilibrada"), (10, "Alta"), (14, "Máxima")]
+BUFERES = [0, 256, 512, 1024, 2048]
+
+# ---- paleta (oscuro, acento verde-turquesa como el logo de CachyOS)
+C = dict(bg="#121215", side="#17171b", card="#1e1e24", chip="#2a2a32", chiph="#34343e", text="#f3f3f6",
+         muted="#8b8b97", acc="#2fd9bd", acc2="#4c9dff", grn="#34d399", yel="#fbbf24", red="#f87171", off="#2a2a32",
+         line="#2c2c35")
+
+
+def q(c): return QColor(C.get(c, c))
+
+
+QSS = f"""
+QWidget {{ color: {C['text']}; font-family: 'Inter'; font-size: 10pt; }}
+QWidget#raiz, QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget {{ background: {C['bg']}; }}
+QWidget#lateral {{ background: {C['side']}; }}
+QFrame#card {{ background: {C['card']}; border-radius: 18px; }}
+QLabel {{ background: transparent; }}
+QLabel#h1 {{ font-size: 20pt; font-weight: 700; }}
+QLabel#h2 {{ font-size: 12pt; font-weight: 600; }}
+QLabel#grande {{ font-size: 21pt; font-weight: 700; }}
+QLabel#muted, QLabel#nota {{ color: {C['muted']}; font-size: 9pt; }}
+QLabel#pill {{ background: {C['chip']}; border-radius: 10px; padding: 3px 11px; font-size: 9pt; font-weight: 600; }}
+QLabel#pillacc {{ background: {C['acc']}; color: #06201c; border-radius: 10px; padding: 3px 11px;
+                  font-size: 9pt; font-weight: 700; }}
+QPushButton {{ background: {C['chip']}; border: none; border-radius: 11px; padding: 8px 16px; font-weight: 500; }}
+QPushButton:hover {{ background: {C['chiph']}; }}
+QPushButton[chip="true"] {{ padding: 9px 6px; min-width: 66px; }}
+QPushButton[chip="true"]:checked {{ background: {C['acc']}; color: #06201c; font-weight: 700; }}
+QPushButton[nav="true"] {{ background: transparent; text-align: left; padding: 11px 16px; border-radius: 12px;
+                          font-size: 10.5pt; color: {C['muted']}; }}
+QPushButton[nav="true"]:hover {{ background: {C['card']}; color: {C['text']}; }}
+QPushButton[nav="true"]:checked {{ background: {C['card']}; color: {C['text']}; font-weight: 700; }}
+QPushButton#primario {{ background: {C['acc']}; color: #06201c; font-weight: 700; padding: 10px 26px; }}
+QPushButton#primario:hover {{ background: #52e6cf; }}
+QSlider::groove:horizontal {{ height: 6px; background: {C['off']}; border-radius: 3px; }}
+QSlider::sub-page:horizontal {{ background: {C['acc']}; border-radius: 3px; }}
+QSlider::handle:horizontal {{ background: #ffffff; width: 16px; height: 16px; margin: -5px 0; border-radius: 8px; }}
+QComboBox {{ background: {C['chip']}; border: none; border-radius: 10px; padding: 7px 12px; }}
+QComboBox:hover {{ background: {C['chiph']}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox QAbstractItemView {{ background: {C['chip']}; border: 1px solid {C['line']}; border-radius: 8px;
+                              selection-background-color: {C['acc']}; selection-color: #06201c; outline: 0; padding: 4px; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {C['chip']}; border-radius: 4px; min-height: 30px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+"""
+
+
+def khz(r): return f"{r/1000:g} kHz"
+
+
+# ---------------------------------------------------------------- acceso a PipeWire / PulseAudio
+def pactl(*args):
+    try:
+        return subprocess.run(["pactl", *args], capture_output=True, text=True, timeout=5).stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _json(*args):
+    try:
+        return json.loads(pactl("--format=json", *args) or "[]")
+    except ValueError:
+        return []
+
+
+def lista(tipo):
+    """Dispositivos de 'sinks' o 'sources' (sin los 'monitor')."""
+    return [d for d in _json("list", tipo) if not d["name"].endswith(".monitor")]
+
+
+def flujos(tipo): return _json("list", tipo)
+
+
+def capacidades(tarjeta, seccion):
+    """Frecuencias y bits que admite un aparato USB, según ALSA."""
+    try:
+        t = open(f"/proc/asound/card{tarjeta}/stream0").read()
+    except OSError:
+        return [], []
+    parte = re.search(rf"(?ms)^{seccion}:$(.*?)(?=^(?:Playback|Capture):$|\Z)", t)
+    if not parte: return [], []
+    rates = {int(x) for l in re.findall(r"Rates: (.+)", parte[1]) for x in re.findall(r"\d+", l)}
+    bits = {int(x) for x in re.findall(r"Bits: (\d+)", parte[1])}
+    return sorted(r for r in rates if r >= 44100), sorted(b for b in bits if b in (16, 24, 32))
+
+
+def detectar():
+    """La salida y el micrófono predeterminados del sistema."""
+    encontrados = {}
+    for clave, tipo, cual, corto, icono, seccion, tope in (
+            ("salida", "sinks", "get-default-sink", "Salida", "auriculares", "Playback", 192000),
+            ("mic", "sources", "get-default-source", "Micrófono", "microfono", "Capture", 96000)):
+        nombre = pactl(cual).strip()
+        x = next((d for d in lista(tipo) if d["name"] == nombre), None)
+        if not x: continue
+        rates, bits = capacidades(x.get("properties", {}).get("alsa.card", ""), seccion)
+        rates = rates or [44100, 48000, 96000]; bits = bits or [16, 24]
+        rec = (24 if 24 in bits else bits[-1], max([r for r in rates if r <= tope] or rates))
+        encontrados[clave] = dict(nombre=f"{corto} — {x.get('description', nombre)}", corto=corto, tipo=tipo,
+                                  archivo=f"51-audio-{clave}.conf", nodo=nombre, icono=icono,
+                                  bits=bits, rates=rates, rec=rec)
+    return encontrados
+
+
+def volumen(d):
+    v = list(d.get("volume", {}).values())
+    return int(v[0]["value_percent"].rstrip("%")) if v else 0
+
+
+def parse_spec(spec):
+    """'s24le 2ch 192000Hz' -> (24, 2, 192000)"""
+    try:
+        f, c, r = spec.split()
+        bits = int("".join(ch for ch in f if ch.isdigit()) or 0)
+        return (bits if bits else 0), int(c.rstrip("ch")), int(r.rstrip("Hz"))
+    except ValueError:
+        return 0, 2, 48000
+
+
+def actual(d):
+    """(bits, rate) que PipeWire usa de verdad para un dispositivo de DEVS, o None."""
+    for x in lista(d["tipo"]):
+        if x["name"] == d["nodo"]:
+            b, _, r = parse_spec(x["sample_specification"])
+            return b, r
+    return None
+
+
+def ajuste_pw(clave):
+    try:
+        out = subprocess.run(["pw-metadata", "-n", "settings", "0", clave], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"value:'(\d+)'", out)
+    return int(m.group(1)) if m else None
+
+
+def calidad_remuestreo_actual():
+    try:
+        m = re.search(r"resample\.quality\s*=\s*(\d+)", open(f"{PW}/10-sample-rates.conf").read())
+        return int(m.group(1)) if m else 14
+    except OSError:
+        return 14
+
+
+def bufer_actual():
+    try:
+        m = re.search(r"default\.clock\.quantum\s*=\s*(\d+)", open(f"{PW}/20-latencia.conf").read())
+        return int(m.group(1)) if m else 0
+    except OSError:
+        return 0
+
+
+def escribir(d, bits, rate):
+    os.makedirs(WP, exist_ok=True)
+    with open(f"{WP}/{d['archivo']}", "w") as fh:
+        fh.write(f"""# {d['nombre'].split('—')[1].strip()}: {bits} bits / {rate} Hz (creado por cachy-audio)
+monitor.alsa.rules = [
+  {{
+    matches = [ {{ node.name = "{d['nodo']}" }} ]
+    actions = {{ update-props = {{ audio.format = "{FMT[bits]}"  audio.rate = {rate} }} }}
+  }}
+]
+""")
+
+
+def reloj(rate, calidad=14):
+    os.makedirs(PW, exist_ok=True)
+    os.makedirs(PWP, exist_ok=True)
+    with open(f"{PW}/10-sample-rates.conf", "w") as fh:
+        fh.write(f"""# Audio fijo a {rate} Hz (creado por cachy-audio). Remuestreo de máxima calidad para lo demás.
+context.properties = {{
+    default.clock.rate          = {rate}
+    default.clock.allowed-rates = [ {rate} ]
+}}
+stream.properties = {{
+    resample.quality = {calidad}
+}}
+""")
+    with open(f"{PWP}/10-resample.conf", "w") as fh:
+        fh.write(f"""stream.properties = {{
+    resample.quality = {calidad}
+}}
+""")
+
+
+def latencia(n):
+    """n = muestras por búfer; 0 = automático (se borra la regla)."""
+    ruta = f"{PW}/20-latencia.conf"
+    if n == 0:
+        if os.path.exists(ruta):
+            os.remove(ruta)
+        return
+    os.makedirs(PW, exist_ok=True)
+    with open(ruta, "w") as fh:
+        fh.write(f"""# Tamaño de búfer fijo: {n} muestras (creado por cachy-audio)
+context.properties = {{
+    default.clock.quantum     = {n}
+    default.clock.min-quantum = {n}
+    default.clock.max-quantum = {n}
+}}
+""")
+
+
+def reiniciar_audio(esperar=True):
+    QApplication.setOverrideCursor(Qt.WaitCursor)
+    subprocess.run(["systemctl", "--user", "restart", "pipewire", "pipewire-pulse", "wireplumber"])
+    if esperar:
+        for _ in range(20):
+            time.sleep(0.3)
+            if all(actual(d) for d in DEVS.values()): break
+    QApplication.restoreOverrideCursor()
+
+
+def etiqueta_calidad(bits, rate):
+    if bits >= 24 and rate >= 88200: return "Hi-Res"
+    if bits >= 24: return "Estudio"
+    if rate >= 44100: return "CD"
+    return ""
+
+
+# ---------------------------------------------------------------- captura en vivo (nivel + espectro)
+BANDAS = 44
+
+
+class Captador(QObject):
+    """Lee lo que suena (monitor de la salida o la entrada) con parec y calcula picos y espectro."""
+    datos = Signal(float, float, object)
+
+    def __init__(self):
+        super().__init__()
+        self.p = None; self.objetivo = None; self.buf = bytearray()
+        self.N, self.RATE = 2048, 48000
+        bordes = np.geomspace(40, 16000, BANDAS + 1)
+        freqs = np.fft.rfftfreq(self.N, 1 / self.RATE)
+        self.idx = []
+        for i in range(BANDAS):
+            a = int(np.searchsorted(freqs, bordes[i])); b = int(np.searchsorted(freqs, bordes[i + 1]))
+            self.idx.append((a, max(b, a + 1)))
+        centros = np.sqrt(bordes[:-1] * bordes[1:])
+        self.inclinacion = 3.0 * np.log2(centros / 500.0)          # +3 dB/octava: los agudos también se ven
+        self.win = np.hanning(self.N).astype(np.float32)
+
+    def iniciar(self, dispositivo, canales):
+        if self.objetivo == (dispositivo, canales) and self.p and self.p.state() != QProcess.NotRunning:
+            return
+        self.detener()
+        self.objetivo = (dispositivo, canales)
+        p = QProcess(self)
+        p.readyReadStandardOutput.connect(self.leer)
+        p.start("parec", [f"--device={dispositivo}", "--format=s16le", f"--rate={self.RATE}", f"--channels={canales}",
+                          "--latency-msec=25", "--client-name=Panel de audio", "--stream-name=medidor"])
+        self.p = p
+
+    def detener(self):
+        if self.p:
+            self.p.readyReadStandardOutput.disconnect()
+            self.p.kill(); self.p.waitForFinished(300)
+            self.p = None
+        self.objetivo = None; self.buf.clear()
+
+    def vigilar(self):
+        """Si PipeWire se reinició y parec murió, volver a lanzarlo."""
+        if self.objetivo and (not self.p or self.p.state() == QProcess.NotRunning):
+            o = self.objetivo; self.objetivo = None
+            self.iniciar(*o)
+
+    def leer(self):
+        if not self.p: return
+        canales = self.objetivo[1] if self.objetivo else 2
+        self.buf += bytes(self.p.readAllStandardOutput())
+        n = self.N * 2 * canales
+        if len(self.buf) < n: return
+        a = np.frombuffer(bytes(self.buf[-n:]), dtype=np.int16).reshape(-1, canales).astype(np.float32) / 32768.0
+        self.buf.clear()
+        izq, der = float(np.abs(a[:, 0]).max()), float(np.abs(a[:, -1]).max())
+        mag = np.abs(np.fft.rfft(a.mean(axis=1) * self.win)) / (self.N / 4)
+        b = np.array([mag[i0:i1].max() for i0, i1 in self.idx])
+        db = 20 * np.log10(np.maximum(b, 1e-7)) + self.inclinacion
+        self.datos.emit(izq, der, np.clip((db + 78) / 62, 0, 1))
+
+
+# ---------------------------------------------------------------- widgets propios
+class Medidor(QWidget):
+    """Medidor de nivel segmentado, estéreo (o mono) con retención de pico."""
+    SEG = 42
+
+    def __init__(self, canales=2):
+        super().__init__()
+        self.canales = canales
+        self.n = [0.0, 0.0]; self.pico = [0.0, 0.0]
+        self.setMinimumHeight(40 if canales == 2 else 22)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def poner_canales(self, c):
+        if c != self.canales:
+            self.canales = c; self.setFixedHeight(40 if c == 2 else 22); self.update()
+
+    @staticmethod
+    def frac(x): return min(1.0, max(0.0, (20 * math.log10(max(x, 1e-5)) + 60) / 60))
+
+    def poner(self, l, r):
+        for i, v in enumerate((l, r)):
+            f = self.frac(v)
+            self.n[i] = f if f > self.n[i] else self.n[i] * 0.80 + f * 0.20
+            self.pico[i] = max(self.pico[i] - 0.012, self.n[i])
+        self.update()
+
+    def reposo(self):
+        self.n = [0.0, 0.0]; self.pico = [0.0, 0.0]; self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        filas = self.canales
+        gap, alto_f = 3, (self.height() - 4) / filas
+        ancho = (self.width() - 22 - gap * (self.SEG - 1)) / self.SEG
+        for fi in range(filas):
+            y = fi * (alto_f + 4)
+            p.setPen(q("muted")); f = QFont("Inter"); f.setPixelSize(10); p.setFont(f)
+            p.drawText(QRectF(0, y, 16, alto_f), Qt.AlignVCenter | Qt.AlignLeft, ("L", "R")[fi] if filas == 2 else "M")
+            nivel, pico = self.n[fi], self.pico[fi]
+            for i in range(self.SEG):
+                x = 22 + i * (ancho + gap); fr = i / self.SEG
+                encendido = fr < nivel
+                es_pico = int(pico * self.SEG) == i and pico > 0.02
+                if encendido or es_pico:
+                    col = q("grn") if fr < 0.62 else q("yel") if fr < 0.86 else q("red")
+                    if not encendido: col = col.lighter(120)
+                else:
+                    col = q("off")
+                p.setPen(Qt.NoPen); p.setBrush(col)
+                p.drawRoundedRect(QRectF(x, y, ancho, alto_f), 2.5, 2.5)
+
+
+class Espectro(QWidget):
+    """Analizador de espectro: barras con degradado y retención de pico."""
+    def __init__(self):
+        super().__init__()
+        self.v = np.zeros(BANDAS); self.pico = np.zeros(BANDAS)
+        self.setMinimumHeight(110)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def poner(self, bandas):
+        self.v = np.where(bandas > self.v, bandas, self.v * 0.84 + bandas * 0.16)
+        self.pico = np.maximum(self.pico - 0.015, self.v)
+        self.update()
+
+    def reposo(self):
+        self.v = np.zeros(BANDAS); self.pico = np.zeros(BANDAS); self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        W, Hh = self.width(), self.height() - 16
+        p.setPen(QPen(q("line"), 1))
+        for k in range(1, 4):
+            y = Hh * k / 4
+            p.drawLine(0, int(y), W, int(y))
+        gap = 3; bw = (W - gap * (BANDAS - 1)) / BANDAS
+        for i in range(BANDAS):
+            x = i * (bw + gap); h = max(3.0, self.v[i] * (Hh - 2))
+            g = QLinearGradient(0, Hh, 0, Hh - h)
+            g.setColorAt(0, q("acc2")); g.setColorAt(1, q("acc"))
+            p.setPen(Qt.NoPen); p.setBrush(g)
+            p.drawRoundedRect(QRectF(x, Hh - h, bw, h), 2.5, 2.5)
+            if self.pico[i] > 0.04:
+                p.setBrush(QColor(255, 255, 255, 190))
+                p.drawRoundedRect(QRectF(x, Hh - self.pico[i] * (Hh - 2) - 3, bw, 2), 1, 1)
+        f = QFont("Inter"); f.setPixelSize(10); p.setFont(f); p.setPen(q("muted"))
+        for hz, txt in ((40, "40 Hz"), (100, "100"), (500, "500"), (1000, "1 kHz"), (5000, "5 kHz"), (16000, "16 kHz")):
+            xf = math.log(hz / 40) / math.log(16000 / 40) * (W - bw) + bw / 2
+            xf = min(max(xf, 24), W - 24)
+            p.drawText(QRectF(xf - 30, Hh + 2, 60, 14), Qt.AlignHCenter | Qt.AlignTop, txt)
+
+
+class Icono(QWidget):
+    """Icono redondo dibujado (auriculares / micrófono / altavoz) para no depender del tema de iconos."""
+    def __init__(self, tipo, tam=44, color="acc"):
+        super().__init__()
+        self.tipo, self.color = tipo, color
+        self.setFixedSize(tam, tam)
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        s = self.width(); col = q(self.color)
+        fondo = QColor(col); fondo.setAlpha(38)
+        p.setPen(Qt.NoPen); p.setBrush(fondo); p.drawEllipse(0, 0, s, s)
+        pen = QPen(col, s * 0.07, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin); p.setPen(pen); p.setBrush(Qt.NoBrush)
+        if self.tipo == "auriculares":
+            p.drawArc(QRectF(s * .24, s * .22, s * .52, s * .5), 0, 180 * 16)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(s * .22, s * .50, s * .12, s * .22), s * .04, s * .04)
+            p.drawRoundedRect(QRectF(s * .66, s * .50, s * .12, s * .22), s * .04, s * .04)
+        elif self.tipo == "microfono":
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(s * .40, s * .20, s * .20, s * .34), s * .10, s * .10)
+            p.setBrush(Qt.NoBrush)
+            p.drawArc(QRectF(s * .30, s * .30, s * .40, s * .34), 180 * 16, 180 * 16)
+            p.drawLine(QPointF(s * .5, s * .64), QPointF(s * .5, s * .76))
+            p.drawLine(QPointF(s * .40, s * .76), QPointF(s * .60, s * .76))
+        else:                                                      # altavoz
+            p.setBrush(col)
+            path = QPainterPath(); path.moveTo(s * .28, s * .42); path.lineTo(s * .40, s * .42)
+            path.lineTo(s * .54, s * .30); path.lineTo(s * .54, s * .70); path.lineTo(s * .40, s * .58)
+            path.lineTo(s * .28, s * .58); path.closeSubpath(); p.drawPath(path)
+
+
+class BotonSilencio(QPushButton):
+    def __init__(self):
+        super().__init__()
+        self.setCheckable(True); self.setFixedSize(38, 38); self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Silenciar")
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        silenciado = self.isChecked()
+        p.setPen(Qt.NoPen); p.setBrush(q("red") if silenciado else (q("chiph") if self.underMouse() else q("chip")))
+        p.drawEllipse(self.rect())
+        s = self.width(); col = QColor("white")
+        p.setBrush(col)
+        path = QPainterPath(); path.moveTo(s * .26, s * .42); path.lineTo(s * .38, s * .42)
+        path.lineTo(s * .52, s * .29); path.lineTo(s * .52, s * .71); path.lineTo(s * .38, s * .58)
+        path.lineTo(s * .26, s * .58); path.closeSubpath(); p.drawPath(path)
+        p.setBrush(Qt.NoBrush); p.setPen(QPen(col, s * .06, Qt.SolidLine, Qt.RoundCap))
+        if silenciado:
+            p.drawLine(QPointF(s * .60, s * .40), QPointF(s * .76, s * .60))
+            p.drawLine(QPointF(s * .76, s * .40), QPointF(s * .60, s * .60))
+        else:
+            p.drawArc(QRectF(s * .52, s * .38, s * .16, s * .24), -60 * 16, 120 * 16)
+            p.drawArc(QRectF(s * .52, s * .30, s * .28, s * .40), -60 * 16, 120 * 16)
+
+
+class Escala(QWidget):
+    """Escala de latencia en milisegundos con las opciones marcadas y el valor actual."""
+    MAXMS = 12.0
+
+    def __init__(self):
+        super().__init__()
+        self.ms = None; self.marcas = []; self.sel = None
+        self.setFixedHeight(86)
+
+    def poner(self, ms, marcas, seleccion):
+        self.ms, self.marcas, self.sel = ms, marcas, seleccion; self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        W = self.width() - 30; x0, y = 15, 46
+        g = QLinearGradient(x0, 0, x0 + W, 0)
+        g.setColorAt(0, q("grn")); g.setColorAt(0.5, q("acc2")); g.setColorAt(1, q("yel"))
+        p.setPen(Qt.NoPen); p.setBrush(q("off")); p.drawRoundedRect(QRectF(x0, y, W, 10), 5, 5)
+        if self.ms is not None:
+            wv = min(W, W * self.ms / self.MAXMS)
+            p.setBrush(g); p.drawRoundedRect(QRectF(x0, y, max(10, wv), 10), 5, 5)
+        f = QFont("Inter"); f.setPixelSize(10); p.setFont(f)
+        for ms, txt in self.marcas:
+            x = x0 + W * ms / self.MAXMS
+            p.setPen(q("muted")); p.drawLine(QPointF(x, y + 14), QPointF(x, y + 20))
+            p.drawText(QRectF(x - 40, y + 22, 80, 14), Qt.AlignHCenter, txt)
+        if self.ms is not None:
+            x = x0 + min(W, W * self.ms / self.MAXMS)
+            p.setPen(Qt.NoPen); p.setBrush(QColor("white")); p.drawEllipse(QPointF(x, y + 5), 9, 9)
+            f2 = QFont("Inter"); f2.setPixelSize(12); f2.setBold(True); p.setFont(f2); p.setPen(q("text"))
+            p.drawText(QRectF(x - 40, 8, 80, 18), Qt.AlignHCenter, f"{self.ms:.1f} ms")
+
+
+def pill(texto, acento=False):
+    l = QLabel(texto); l.setObjectName("pillacc" if acento else "pill"); return l
+
+
+def card():
+    f = QFrame(); f.setObjectName("card"); return f
+
+
+def etiqueta(texto, nombre="muted"):
+    l = QLabel(texto); l.setObjectName(nombre); l.setWordWrap(True); return l
+
+
+class Chips(QWidget):
+    """Grupo de botones-chip excluyentes."""
+    def __init__(self, opciones, columnas=4):
+        super().__init__()
+        self.vals = [v for v, _ in opciones]
+        self.g = QButtonGroup(self); self.g.setExclusive(True)
+        lay = QGridLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(8)
+        for i, (v, t) in enumerate(opciones):
+            b = QPushButton(t); b.setCheckable(True); b.setProperty("chip", True); b.setCursor(Qt.PointingHandCursor)
+            self.g.addButton(b, i); lay.addWidget(b, i // columnas, i % columnas)
+
+    def valor(self):
+        i = self.g.checkedId(); return self.vals[i] if i >= 0 else None
+
+    def poner(self, v):
+        if v in self.vals: self.g.button(self.vals.index(v)).setChecked(True)
+
+    def conectar(self, fn): self.g.idClicked.connect(lambda _: fn())
+
+
+# ---------------------------------------------------------------- tarjeta de dispositivo (página Resumen)
+class TarjetaDispositivo(QFrame):
+    def __init__(self, tipo):
+        super().__init__()
+        self.setObjectName("card")
+        self.tipo = tipo                                  # "sinks" | "sources"
+        self.s = "sink" if tipo == "sinks" else "source"
+        self.cap = Captador()
+        lay = QVBoxLayout(self); lay.setContentsMargins(22, 20, 22, 20); lay.setSpacing(14)
+        cab = QHBoxLayout(); cab.setSpacing(14)
+        self.icono = Icono("auriculares" if tipo == "sinks" else "microfono")
+        tit = QVBoxLayout(); tit.setSpacing(2)
+        self.titulo = QLabel("—"); self.titulo.setObjectName("h2")
+        self.sub = etiqueta("Salida · por defecto" if tipo == "sinks" else "Entrada · por defecto")
+        tit.addWidget(self.titulo); tit.addWidget(self.sub)
+        self.estado = QLabel("●"); self.estado.setObjectName("muted")
+        cab.addWidget(self.icono); cab.addLayout(tit, 1); cab.addWidget(self.estado, 0, Qt.AlignTop)
+        lay.addLayout(cab)
+        ins = QHBoxLayout(); ins.setSpacing(8)
+        self.p_bits, self.p_rate, self.p_ch = pill("—"), pill("—"), pill("—")
+        self.p_tag = pill("", True); self.p_tag.hide()
+        for w in (self.p_bits, self.p_rate, self.p_ch, self.p_tag): ins.addWidget(w)
+        ins.addStretch()
+        lay.addLayout(ins)
+        self.espectro = Espectro(); lay.addWidget(self.espectro, 1)
+        self.medidor = Medidor(); lay.addWidget(self.medidor)
+        self.cap.datos.connect(self._datos)
+        vol = QHBoxLayout(); vol.setSpacing(12)
+        self.mute = BotonSilencio()
+        self.sl = QSlider(Qt.Horizontal); self.sl.setRange(0, 150)
+        self.lbl_v = QLabel("0 %"); self.lbl_v.setMinimumWidth(50); self.lbl_v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        vol.addWidget(self.mute); vol.addWidget(self.sl, 1); vol.addWidget(self.lbl_v)
+        lay.addLayout(vol)
+        self.cb = QComboBox(); lay.addWidget(self.cb)
+        self.cb.activated.connect(self.elegir)
+        self.sl.valueChanged.connect(self.mover)
+        self.mute.toggled.connect(self.silenciar)
+        self.pend = QTimer(self); self.pend.setSingleShot(True); self.pend.setInterval(60)
+        self.pend.timeout.connect(self.aplicar_volumen)
+        self.defecto = ""
+
+    def _datos(self, l, r, bandas):
+        self.medidor.poner(l, r); self.espectro.poner(bandas)
+
+    def por_defecto(self): return pactl(f"get-default-{self.s}").strip()
+
+    def refrescar(self, capturar=True):
+        devs = lista(self.tipo); defecto = self.por_defecto(); self.defecto = defecto
+        d = next((x for x in devs if x["name"] == defecto), None)
+        if not self.sl.isSliderDown():
+            for w in (self.cb, self.sl, self.mute): w.blockSignals(True)
+            self.cb.clear()
+            for x in devs: self.cb.addItem(x["description"], x["name"])
+            i = self.cb.findData(defecto)
+            if i >= 0: self.cb.setCurrentIndex(i)
+            if d:
+                self.sl.setValue(volumen(d)); self.lbl_v.setText(f"{volumen(d)} %"); self.mute.setChecked(bool(d["mute"]))
+            for w in (self.cb, self.sl, self.mute): w.blockSignals(False)
+            self.mute.update()
+        if not d:
+            self.titulo.setText("Sin dispositivo"); self.cap.detener(); self.espectro.reposo(); self.medidor.reposo()
+            return
+        bits, ch, rate = parse_spec(d["sample_specification"])
+        self.titulo.setText(d["description"])
+        self.p_bits.setText(f"{bits}-bit"); self.p_rate.setText(khz(rate)); self.p_ch.setText("Estéreo" if ch == 2 else "Mono" if ch == 1 else f"{ch} canales")
+        tag = etiqueta_calidad(bits, rate); self.p_tag.setText(tag); self.p_tag.setVisible(bool(tag))
+        activo = d["state"] == "RUNNING"
+        self.estado.setText("● Activo" if activo else "● En espera")
+        self.estado.setStyleSheet(f"color: {C['grn'] if activo else C['muted']}; font-size: 9pt; font-weight: 600;")
+        self.medidor.poner_canales(1 if ch == 1 else 2)
+        if capturar:
+            self.cap.vigilar()
+            self.cap.iniciar(defecto + ".monitor" if self.tipo == "sinks" else defecto, 1 if ch == 1 else 2)
+
+    def parar(self):
+        self.cap.detener(); self.espectro.reposo(); self.medidor.reposo()
+
+    def elegir(self, _):
+        n = self.cb.currentData()
+        if n: pactl(f"set-default-{self.s}", n); self.refrescar()
+
+    def mover(self, v):
+        self.lbl_v.setText(f"{v} %"); self.pend.start()
+
+    def aplicar_volumen(self): pactl(f"set-{self.s}-volume", self.por_defecto(), f"{self.sl.value()}%")
+
+    def silenciar(self, on): pactl(f"set-{self.s}-mute", self.por_defecto(), "1" if on else "0")
+
+
+class Estadistica(QFrame):
+    def __init__(self, titulo):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QVBoxLayout(self); lay.setContentsMargins(20, 14, 20, 14); lay.setSpacing(0)
+        self.v = QLabel("—"); self.v.setObjectName("grande")
+        lay.addWidget(self.v); lay.addWidget(etiqueta(titulo))
+
+    def poner(self, texto): self.v.setText(texto)
+
+
+class PaginaResumen(QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self); lay.setContentsMargins(26, 22, 26, 22); lay.setSpacing(16)
+        cab = QLabel("Resumen"); cab.setObjectName("h1"); lay.addWidget(cab)
+        fila = QHBoxLayout(); fila.setSpacing(16)
+        self.sal = TarjetaDispositivo("sinks"); self.ent = TarjetaDispositivo("sources")
+        fila.addWidget(self.sal, 1); fila.addWidget(self.ent, 1)
+        lay.addLayout(fila, 1)
+        est = QHBoxLayout(); est.setSpacing(16)
+        self.e_reloj, self.e_bufer, self.e_rem = Estadistica("Reloj del sistema"), Estadistica("Búfer · latencia"), Estadistica("Remuestreo")
+        for e in (self.e_reloj, self.e_bufer, self.e_rem): est.addWidget(e, 1)
+        lay.addLayout(est)
+
+    def refrescar(self, capturar=True):
+        self.sal.refrescar(capturar); self.ent.refrescar(capturar)
+        r, qn = ajuste_pw("clock.rate"), ajuste_pw("clock.quantum")
+        self.e_reloj.poner(khz(r) if r else "—")
+        self.e_bufer.poner(f"{qn} · {qn / r * 1000:.1f} ms" if qn and r else "—")
+        self.e_rem.poner(dict(REMUESTREO).get(calidad_remuestreo_actual(), "—"))
+
+    def parar(self): self.sal.parar(); self.ent.parar()
+
+
+# ---------------------------------------------------------------- página Calidad
+class PaginaCalidad(QWidget):
+    def __init__(self, ventana):
+        super().__init__()
+        self.v = ventana
+        lay = QVBoxLayout(self); lay.setContentsMargins(26, 22, 26, 22); lay.setSpacing(16)
+        h = QLabel("Calidad de audio"); h.setObjectName("h1"); lay.addWidget(h)
+        self.ui = {}
+        cols = QHBoxLayout(); cols.setSpacing(16)
+        for k, d in DEVS.items():
+            c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(22, 20, 22, 20); cl.setSpacing(12)
+            cab = QHBoxLayout(); cab.setSpacing(12)
+            tt = QVBoxLayout(); tt.setSpacing(2)
+            t = QLabel(d["nombre"]); t.setObjectName("h2")
+            ahora = etiqueta("")
+            tt.addWidget(t); tt.addWidget(ahora)
+            cab.addWidget(Icono(d["icono"], 40)); cab.addLayout(tt, 1); cl.addLayout(cab)
+            cl.addWidget(etiqueta("Profundidad de bits"))
+            bits = Chips([(b, f"{b} bits") for b in d["bits"]], 3); cl.addWidget(bits)
+            cl.addWidget(etiqueta("Frecuencia de muestreo"))
+            rates = Chips([(r, khz(r) + (" ★" if r == d["rec"][1] else "")) for r in d["rates"]], 4)
+            for i, r in enumerate(d["rates"]):
+                if r in NOTAS: rates.g.button(i).setToolTip(NOTAS[r])
+            cl.addWidget(rates)
+            cl.addStretch()
+            cols.addWidget(c, 1); self.ui[k] = (bits, rates, ahora)
+        lay.addLayout(cols)
+        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(22, 18, 22, 18); cl.setSpacing(10)
+        t = QLabel("Sistema de audio"); t.setObjectName("h2"); cl.addWidget(t)
+        cl.addWidget(etiqueta("Calidad de remuestreo: lo que no está a la frecuencia del DAC se convierte. «Máxima» usa más CPU y suena mejor."))
+        self.rem = Chips([(q_, n) for q_, n in REMUESTREO], 4); cl.addWidget(self.rem)
+        lay.addWidget(c)
+        lay.addStretch()
+        pie = QHBoxLayout()
+        self.msg = QLabel(""); self.msg.setObjectName("muted")
+        b_rec = QPushButton("Recomendado"); b_ok = QPushButton("Aplicar"); b_ok.setObjectName("primario")
+        b_rec.clicked.connect(self.recomendado); b_ok.clicked.connect(self.aplicar)
+        pie.addWidget(self.msg, 1); pie.addWidget(b_rec); pie.addWidget(b_ok)
+        lay.addLayout(pie)
+        lay.addWidget(etiqueta("Al aplicar, el sonido se corta ~2 segundos. Si una app ya estaba sonando, reábrela."))
+        self.cargar()
+
+    def cargar(self):
+        for k, d in DEVS.items():
+            bits, rates, _ = self.ui[k]
+            a = actual(d); b, r = a if a else d["rec"]
+            bits.poner(b); rates.poner(r)
+        self.rem.poner(calidad_remuestreo_actual())
+        self.refrescar()
+
+    def refrescar(self):
+        for k, d in DEVS.items():
+            a = actual(d)
+            self.ui[k][2].setText(f"En uso ahora: {a[0]} bits · {khz(a[1])}" if a else "Dispositivo no conectado")
+
+    def recomendado(self):
+        for k, d in DEVS.items():
+            self.ui[k][0].poner(d["rec"][0]); self.ui[k][1].poner(d["rec"][1])
+        self.rem.poner(14)
+
+    def aplicar(self):
+        for k, d in DEVS.items():
+            b, r = self.ui[k][0].valor(), self.ui[k][1].valor()
+            if b and r: escribir(d, b, r)
+        r = (self.ui["salida"][1].valor() if "salida" in self.ui else 0) or 48000
+        reloj(r, self.rem.valor() or 14)
+        reiniciar_audio()
+        self.v.refrescar_todo()
+        self.msg.setText("✓ Aplicado")
+        self.msg.setStyleSheet(f"color: {C['grn']}; font-weight: 600;")
+        QTimer.singleShot(5000, lambda: self.msg.setText(""))
+
+
+# ---------------------------------------------------------------- página Latencia
+class PaginaLatencia(QWidget):
+    def __init__(self, ventana):
+        super().__init__()
+        self.v = ventana
+        lay = QVBoxLayout(self); lay.setContentsMargins(26, 22, 26, 22); lay.setSpacing(16)
+        h = QLabel("Latencia"); h.setObjectName("h1"); lay.addWidget(h)
+        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(24, 20, 24, 20); cl.setSpacing(14)
+        self.grande = QLabel("—"); self.grande.setObjectName("grande")
+        cl.addWidget(self.grande)
+        self.det = etiqueta(""); cl.addWidget(self.det)
+        self.escala = Escala(); cl.addWidget(self.escala)
+        lay.addWidget(c)
+        c2 = card(); c2l = QVBoxLayout(c2); c2l.setContentsMargins(24, 20, 24, 20); c2l.setSpacing(12)
+        t = QLabel("Tamaño del búfer"); t.setObjectName("h2"); c2l.addWidget(t)
+        self.rate = ajuste_pw("clock.rate") or 192000
+        self.chips = Chips([(n, ("Auto" if n == 0 else f"{n}\n{n / self.rate * 1000:.1f} ms")) for n in BUFERES], 5)
+        for b in self.chips.g.buttons(): b.setMinimumHeight(54)
+        c2l.addWidget(self.chips)
+        c2l.addWidget(etiqueta("Un búfer pequeño reduce el retraso entre lo que pasa en el juego y lo que oyes, pero si el PC va "
+                               "justo aparecen chasquidos. Competitivo: 256 o 512. Música y video: 1024 o más. «Auto» deja que "
+                               "PipeWire elija según cada app."))
+        lay.addWidget(c2)
+        lay.addStretch()
+        pie = QHBoxLayout(); self.msg = QLabel(""); self.msg.setObjectName("muted")
+        b = QPushButton("Aplicar latencia"); b.setObjectName("primario"); b.clicked.connect(self.aplicar)
+        pie.addWidget(self.msg, 1); pie.addWidget(b); lay.addLayout(pie)
+        self.chips.poner(bufer_actual()); self.refrescar()
+
+    def refrescar(self):
+        qn, r = ajuste_pw("clock.quantum"), ajuste_pw("clock.rate")
+        if qn and r:
+            ms = qn / r * 1000
+            self.grande.setText(f"{ms:.1f} ms"); self.det.setText(f"{qn} muestras a {khz(r)}")
+            marcas = [(n / r * 1000, str(n)) for n in BUFERES if n]
+            self.escala.poner(ms, marcas, None)
+        else:
+            self.grande.setText("—")
+
+    def aplicar(self):
+        latencia(self.chips.valor() or 0)
+        reiniciar_audio()
+        self.v.refrescar_todo()
+        self.msg.setText("✓ Aplicado"); self.msg.setStyleSheet(f"color: {C['grn']}; font-weight: 600;")
+        QTimer.singleShot(5000, lambda: self.msg.setText(""))
+
+
+# ---------------------------------------------------------------- página Estado
+class Fila(QWidget):
+    def __init__(self, tipo, nombre, detalle, estado, vol):
+        super().__init__()
+        lay = QHBoxLayout(self); lay.setContentsMargins(0, 6, 0, 6); lay.setSpacing(12)
+        lay.addWidget(Icono(tipo, 34, "acc2" if tipo == "altavoz" else "acc"))
+        tt = QVBoxLayout(); tt.setSpacing(0)
+        n = QLabel(nombre); n.setObjectName("h2"); n.setStyleSheet("font-size: 10.5pt;")
+        tt.addWidget(n); tt.addWidget(etiqueta(detalle)); lay.addLayout(tt, 1)
+        if estado:
+            lay.addWidget(pill(estado, estado == "Activo"))
+        v = QLabel(vol); v.setObjectName("muted"); v.setMinimumWidth(56); v.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(v)
+
+
+class PaginaEstado(QWidget):
+    def __init__(self):
+        super().__init__()
+        lay = QVBoxLayout(self); lay.setContentsMargins(26, 22, 26, 22); lay.setSpacing(12)
+        h = QLabel("Estado"); h.setObjectName("h1"); lay.addWidget(h)
+        self.sc = QScrollArea(); self.sc.setWidgetResizable(True); self.sc.setFrameShape(QFrame.NoFrame)
+        self.cont = QWidget(); self.cl = QVBoxLayout(self.cont); self.cl.setContentsMargins(0, 0, 8, 0); self.cl.setSpacing(14)
+        self.sc.setWidget(self.cont); lay.addWidget(self.sc, 1)
+        bl = QHBoxLayout()
+        for texto, fn in (("Mezclador por app", lambda: subprocess.Popen(["pavucontrol"], stderr=subprocess.DEVNULL)),
+                          ("Ajustes de sonido de KDE", lambda: subprocess.Popen(["systemsettings", "kcm_pulseaudio"], stderr=subprocess.DEVNULL)),
+                          ("Reiniciar audio", self.reiniciar)):
+            b = QPushButton(texto); b.clicked.connect(fn); bl.addWidget(b)
+        bl.addStretch(); lay.addLayout(bl)
+        self.firma = None
+
+    def reiniciar(self):
+        reiniciar_audio(); self.firma = None; self.refrescar()
+
+    def refrescar(self):
+        r, qn = ajuste_pw("clock.rate"), ajuste_pw("clock.quantum")
+        grupos = []
+        for titulo, tipo, kind in (("Salidas", "sinks", "altavoz"), ("Entradas", "sources", "microfono")):
+            defecto = pactl("get-default-" + ("sink" if tipo == "sinks" else "source")).strip()
+            filas = [(kind, d["description"] + ("  ★" if d["name"] == defecto else ""),
+                      d["sample_specification"].upper().replace("HZ", " Hz"),
+                      "Activo" if d["state"] == "RUNNING" else "En espera",
+                      "Silenc." if d["mute"] else f"{volumen(d)} %") for d in lista(tipo)]
+            grupos.append((titulo, filas))
+        for titulo, tipo, kind in (("Apps reproduciendo", "sink-inputs", "altavoz"), ("Apps grabando", "source-outputs", "microfono")):
+            filas = []
+            for x in flujos(tipo):
+                pr = x.get("properties", {})
+                filas.append((kind, pr.get("application.name") or pr.get("media.name") or "?",
+                              x.get("sample_specification", "").upper().replace("HZ", " Hz"), "", f"{volumen(x)} %"))
+            grupos.append((titulo, filas))
+        firma = (r, qn, tuple((t, tuple(f)) for t, f in grupos))
+        if firma == self.firma: return
+        self.firma = firma
+        while self.cl.count():
+            it = self.cl.takeAt(0)
+            if it.widget(): it.widget().deleteLater()
+        top = card(); tl = QVBoxLayout(top); tl.setContentsMargins(22, 16, 22, 16)
+        t = QLabel(f"PipeWire · reloj {khz(r) if r else '—'} · búfer {qn or '—'} muestras" + (f" ({qn / r * 1000:.1f} ms)" if qn and r else ""))
+        t.setObjectName("h2"); tl.addWidget(t); self.cl.addWidget(top)
+        for titulo, filas in grupos:
+            c = card(); l = QVBoxLayout(c); l.setContentsMargins(22, 16, 22, 14); l.setSpacing(0)
+            tt = QLabel(titulo.upper()); tt.setObjectName("muted"); tt.setStyleSheet("letter-spacing: 1px; font-weight: 700;")
+            l.addWidget(tt)
+            if not filas: l.addWidget(etiqueta("   Ninguna ahora mismo"))
+            for f in filas: l.addWidget(Fila(*f))
+            self.cl.addWidget(c)
+        self.cl.addStretch()
+
+
+# ---------------------------------------------------------------- ventana
+class Logo(QWidget):
+    def __init__(self):
+        super().__init__(); self.setFixedSize(30, 30); self.r = QSvgRenderer(LOGO) if os.path.exists(LOGO) else None
+
+    def paintEvent(self, _):
+        if self.r: p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); self.r.render(p, QRectF(0, 0, 30, 30))
+
+
+class Ventana(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("raiz")
+        self.setWindowTitle("Audio")
+        self.setWindowIcon(QIcon.fromTheme("audio-card"))
+        raiz = QHBoxLayout(self); raiz.setContentsMargins(0, 0, 0, 0); raiz.setSpacing(0)
+        lat = QWidget(); lat.setObjectName("lateral"); lat.setFixedWidth(210)
+        ll = QVBoxLayout(lat); ll.setContentsMargins(14, 18, 14, 18); ll.setSpacing(4)
+        cab = QHBoxLayout(); cab.setContentsMargins(6, 0, 0, 14); cab.setSpacing(10)
+        t = QLabel("Audio"); t.setObjectName("h2"); t.setStyleSheet("font-size: 15pt;")
+        cab.addWidget(Logo()); cab.addWidget(t); cab.addStretch(); ll.addLayout(cab)
+        self.pag = QStackedWidget()
+        self.p_res, self.p_cal = PaginaResumen(), PaginaCalidad(self)
+        self.p_lat, self.p_est = PaginaLatencia(self), PaginaEstado()
+        self.navs = []
+        for i, (w, txt) in enumerate(((self.p_res, "Resumen"), (self.p_cal, "Calidad"), (self.p_lat, "Latencia"), (self.p_est, "Estado"))):
+            self.pag.addWidget(w)
+            b = QPushButton(txt); b.setCheckable(True); b.setProperty("nav", True); b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, i=i: self.ir(i)); ll.addWidget(b); self.navs.append(b)
+        ll.addStretch()
+        raiz.addWidget(lat); raiz.addWidget(self.pag, 1)
+        self.t = QTimer(self); self.t.setInterval(1000); self.t.timeout.connect(self.tic)
+        self.resize(1080, 720); self.setMinimumSize(900, 640)
+        self.ir(0); self.t.start()
+
+    def ir(self, i):
+        self.pag.setCurrentIndex(i)
+        for k, b in enumerate(self.navs): b.setChecked(k == i)
+        if i != 0: self.p_res.parar()
+        self.tic()
+
+    def tic(self):
+        w = self.pag.currentWidget()
+        if not self.isVisible() or self.isMinimized():
+            self.p_res.parar(); return
+        if w is self.p_res: self.p_res.refrescar()
+        elif w is self.p_cal: self.p_cal.refrescar()
+        elif w is self.p_lat: self.p_lat.refrescar()
+        elif w is self.p_est: self.p_est.refrescar()
+
+    def refrescar_todo(self):
+        self.p_cal.refrescar(); self.p_lat.refrescar(); self.p_est.firma = None; self.tic()
+
+    def closeEvent(self, e):
+        self.p_res.parar(); super().closeEvent(e)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    DEVS.update(detectar())
+    app.setStyle("Fusion")
+    app.setStyleSheet(QSS)
+    app.setDesktopFileName("cachy-audio")
+    w = Ventana(); w.show()
+    sys.exit(app.exec())

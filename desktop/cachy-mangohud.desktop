@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MangoHud
+Comment=Configura el HUD de tus juegos
+Exec=@HOME@/.local/bin/cachy-mangohud
+Icon=cachy-mangohud
+Categories=Game;Settings;

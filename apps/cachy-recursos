@@ -1,0 +1,899 @@
+#!/usr/bin/python3 -I
+# Recursos — monitor del sistema moderno (mismo estilo que el panel de Audio).
+#  Resumen · CPU · Memoria · GPU (NVIDIA) · Discos · Red · Procesos.
+# Solo lee datos (psutil, nvidia-smi, sensores); lo único que modifica es "Finalizar" un proceso si tú lo pides.
+import math, os, platform, pwd, re, signal, socket, sys, time
+from collections import deque
+import psutil
+from PySide6.QtCore import Qt, QTimer, QProcess, QObject, QRectF, QPointF
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QIcon
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
+                               QGridLayout, QStackedWidget, QScrollArea, QSizePolicy, QTableWidget,
+                               QTableWidgetItem, QHeaderView, QLineEdit, QAbstractItemView, QMessageBox,
+                               QCheckBox)
+
+H = os.path.expanduser("~")
+LOGO = f"{H}/.local/share/icons/hicolor/scalable/apps/cachy-recursos.svg"
+SEG_HIST = 60                                 # segundos de historial en las gráficas
+MUESTRAS_S = 4                                # muestras por segundo (una cada 250 ms)
+N_HIST = SEG_HIST * MUESTRAS_S
+RELOJ = [0.0, 1.0 / MUESTRAS_S]               # [instante de la última muestra, intervalo real medido]
+
+C = dict(bg="#121215", side="#17171b", card="#1e1e24", chip="#2a2a32", chiph="#34343e", text="#f3f3f6",
+         muted="#8b8b97", acc="#2fd9bd", acc2="#4c9dff", grn="#34d399", yel="#fbbf24", red="#f87171",
+         off="#2a2a32", line="#2c2c35", mor="#a78bfa", rosa="#f472b6")
+
+
+def q(c): return QColor(C.get(c, c))
+
+
+QSS = f"""
+QWidget {{ color: {C['text']}; font-family: 'Inter'; font-size: 10pt; }}
+QWidget#raiz, QStackedWidget, QScrollArea, QScrollArea > QWidget > QWidget {{ background: {C['bg']}; }}
+QWidget#lateral {{ background: {C['side']}; }}
+QFrame#card {{ background: {C['card']}; border-radius: 18px; }}
+QLabel {{ background: transparent; }}
+QLabel#h1 {{ font-size: 20pt; font-weight: 700; }}
+QLabel#h2 {{ font-size: 12pt; font-weight: 600; }}
+QLabel#grande {{ font-size: 21pt; font-weight: 700; }}
+QLabel#medio {{ font-size: 14pt; font-weight: 700; }}
+QLabel#muted, QLabel#nota {{ color: {C['muted']}; font-size: 9pt; }}
+QLabel#pill {{ background: {C['chip']}; border-radius: 10px; padding: 3px 11px; font-size: 9pt; font-weight: 600; }}
+QPushButton {{ background: {C['chip']}; border: none; border-radius: 11px; padding: 8px 16px; font-weight: 500; }}
+QPushButton:hover {{ background: {C['chiph']}; }}
+QPushButton:disabled {{ color: {C['muted']}; }}
+QPushButton[nav="true"] {{ background: transparent; text-align: left; padding: 11px 16px; border-radius: 12px;
+                          font-size: 10.5pt; color: {C['muted']}; }}
+QPushButton[nav="true"]:hover {{ background: {C['card']}; color: {C['text']}; }}
+QPushButton[nav="true"]:checked {{ background: {C['card']}; color: {C['text']}; font-weight: 700; }}
+QPushButton#peligro {{ background: {C['red']}; color: #2a0a0a; font-weight: 700; }}
+QPushButton#primario {{ background: {C['acc']}; color: #06201c; font-weight: 700; }}
+QLineEdit {{ background: {C['chip']}; border: none; border-radius: 10px; padding: 8px 12px; }}
+QCheckBox {{ spacing: 8px; }}
+QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 6px; background: {C['chip']}; }}
+QCheckBox::indicator:checked {{ background: {C['acc']}; }}
+QTableWidget {{ background: transparent; border: none; gridline-color: transparent; outline: 0;
+               selection-background-color: {C['chiph']}; alternate-background-color: transparent; }}
+QTableWidget::item {{ padding: 5px 8px; border: none; }}
+QTableWidget::item:selected {{ background: {C['chiph']}; color: {C['text']}; }}
+QHeaderView {{ background: transparent; }}
+QHeaderView::section {{ background: transparent; color: {C['muted']}; border: none; padding: 8px; font-weight: 700;
+                        font-size: 9pt; }}
+QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar::handle:vertical {{ background: {C['chip']}; border-radius: 4px; min-height: 30px; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QMessageBox, QDialog {{ background: {C['card']}; }}
+"""
+
+
+# ---------------------------------------------------------------- formatos
+def fb(n):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if abs(n) < 1024 or u == "TB":
+            return f"{n:.0f} {u}" if u == "B" else (f"{n:.1f} {u}" if n < 100 else f"{n:.0f} {u}")
+        n /= 1024
+
+
+def fv(n): return fb(n) + "/s"
+
+
+def pct(v): return f"{v:.0f}%"
+
+
+def color_uso(v, base="acc"):
+    return q("red") if v >= 90 else q("yel") if v >= 72 else q(base)
+
+
+def dur(seg):
+    d, r = divmod(int(seg), 86400); h, r = divmod(r, 3600); m = r // 60
+    return (f"{d} d " if d else "") + f"{h} h {m} min"
+
+
+# ---------------------------------------------------------------- recogida de datos
+class Muestreo(QObject):
+    """Lee CPU, memoria, red, discos, sensores y GPU una vez por segundo y guarda el historial."""
+    def __init__(self):
+        super().__init__()
+        mk = lambda: deque(maxlen=N_HIST)
+        self.cpu, self.ram, self.swap, self.gpu, self.vram = mk(), mk(), mk(), mk(), mk()
+        self.down, self.up, self.dr, self.dw = mk(), mk(), mk(), mk()
+        self.cores = [0.0] * psutil.cpu_count()
+        self.cpu_total = 0.0
+        self.vm = psutil.virtual_memory(); self.sw = psutil.swap_memory()
+        self.temps, self.fans = {}, []
+        self.g = {}                                   # última lectura de la GPU
+        self.v_down = self.v_up = self.v_dr = self.v_dw = 0.0
+        self.net_tot = (0, 0)
+        psutil.cpu_percent(percpu=True)
+        self.t = time.monotonic(); self.n_t = 0
+        self.net0 = self._net(); self.dk0 = self._disk()
+        self._freq, self._discos_c, self._nic, self._npids = "", [], None, 0
+        self._gu = 0.0
+        self.proc = QProcess(self); self.proc.readyReadStandardOutput.connect(self._gpu_listo)
+        self._gpu_iniciar()
+        self.cpu_modelo = self._modelo()
+        self.gpu_nombre = ""
+
+    @staticmethod
+    def _modelo():
+        try:
+            for l in open("/proc/cpuinfo"):
+                if l.startswith("model name"): return l.split(":", 1)[1].strip()
+        except OSError:
+            pass
+        return platform.processor() or "CPU"
+
+    @staticmethod
+    def _net():
+        t = psutil.net_io_counters(pernic=True); r = s = 0
+        for k, v in t.items():
+            if k == "lo" or k.startswith(("veth", "docker", "br-", "virbr")): continue
+            r += v.bytes_recv; s += v.bytes_sent
+        return r, s
+
+    @staticmethod
+    def _disk():
+        r = w = 0
+        for k, v in (psutil.disk_io_counters(perdisk=True) or {}).items():
+            if re.fullmatch(r"nvme\d+n\d+|sd[a-z]+", k):                 # discos físicos, sin particiones
+                r += v.read_bytes; w += v.write_bytes
+        return r, w
+
+    def paso(self):
+        ahora = time.monotonic(); dt = max(ahora - self.t, 0.05); self.t = ahora
+        if RELOJ[0]: RELOJ[1] = min(0.6, max(0.15, RELOJ[1] + ((ahora - RELOJ[0]) - RELOJ[1]) * 0.2))
+        RELOJ[0] = ahora
+        self.cores = psutil.cpu_percent(percpu=True)
+        self.cpu_total = sum(self.cores) / max(len(self.cores), 1)
+        self.vm = psutil.virtual_memory(); self.sw = psutil.swap_memory()
+        n = self._net(); self.v_down = max(0, (n[0] - self.net0[0]) / dt); self.v_up = max(0, (n[1] - self.net0[1]) / dt)
+        self.net0 = n; self.net_tot = n
+        d = self._disk(); self.v_dr = max(0, (d[0] - self.dk0[0]) / dt); self.v_dw = max(0, (d[1] - self.dk0[1]) / dt)
+        self.dk0 = d
+        self.cpu.append(self.cpu_total); self.ram.append(self.vm.percent); self.swap.append(self.sw.percent)
+        self.down.append(self.v_down); self.up.append(self.v_up); self.dr.append(self.v_dr); self.dw.append(self.v_dw)
+        self.n_t += 1
+        if self.n_t % MUESTRAS_S == 1: self._lento()                 # lo que cambia poco: 1 vez por segundo
+        if self.proc.state() == QProcess.NotRunning and self.n_t % (MUESTRAS_S * 5) == 0: self._gpu_iniciar()
+        g = self.g
+        self._gu += (g.get("util", 0) - self._gu) * 0.4                 # suaviza las mesetas de la GPU
+        self.gpu.append(self._gu); self.vram.append(g.get("vram_pct", 0))
+
+    def _lento(self):
+        self._sensores()
+        self._freq = self._leer_freq(); self._discos_c = self._leer_discos(); self._nic = self._leer_nic()
+        self._npids = len(psutil.pids())
+
+    def _gpu_iniciar(self):
+        # nvidia-smi se queda abierto y escribe una línea cada 500 ms (más rápido que lanzarlo cada vez)
+        self.proc.start("nvidia-smi", ["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,"
+                                       "power.draw,power.limit,clocks.gr,clocks.mem,fan.speed,pstate",
+                                       "--format=csv,noheader,nounits", "-lms", "500"])
+
+    def _sensores(self):
+        try:
+            t = psutil.sensors_temperatures()
+        except Exception:
+            t = {}
+        def buscar(chip, etiquetas):
+            for x in t.get(chip, []):
+                if x.label in etiquetas: return x.current
+            l = t.get(chip, [])
+            return l[0].current if l else None
+        nv = [x.current for x in t.get("nvme", []) if x.label == "Composite"]
+        self.temps = dict(cpu=buscar("k10temp", ("Tctl", "Tdie")) or buscar("coretemp", ("Package id 0",)), nvme=max(nv) if nv else None,
+                          placa=buscar("nct6798", ("SYSTIN", "AUXTIN0")) if "nct6798" in t else None)
+        try:
+            self.fans = [(f"Ventilador {x.label.replace('fan', '')}", x.current)
+                         for lst in psutil.sensors_fans().values() for x in lst if x.current > 0]
+        except Exception:
+            self.fans = []
+
+    def _gpu_listo(self, *_):
+        s = bytes(self.proc.readAllStandardOutput()).decode(errors="ignore").strip().splitlines()
+        if not s: return
+        c = [x.strip() for x in s[-1].split(",")]               # la lectura más reciente
+        if len(c) < 11: return
+        num = lambda x: float(x) if x.replace(".", "", 1).isdigit() else None
+        used, tot = num(c[2]), num(c[3])
+        self.gpu_nombre = c[0]
+        self.g = dict(util=num(c[1]) or 0, vram=used or 0, vram_tot=tot or 1, vram_pct=(used or 0) / (tot or 1) * 100,
+                      temp=num(c[4]), pot=num(c[5]), pot_lim=num(c[6]), r_gpu=num(c[7]), r_mem=num(c[8]),
+                      fan=num(c[9]), pstate=c[10])
+
+
+class Procesos:
+    """Lista de procesos con CPU % (de toda la máquina) y memoria; agrupable por aplicación."""
+    def __init__(self):
+        self.p = {}; self.n = psutil.cpu_count(); self.usr = {}
+
+    def usuario(self, uid):
+        if uid not in self.usr:
+            try: self.usr[uid] = pwd.getpwuid(uid).pw_name
+            except KeyError: self.usr[uid] = str(uid)
+        return self.usr[uid]
+
+    def leer(self, agrupar=True):
+        vivos = set(psutil.pids()); out = {}
+        for pid in list(self.p):
+            if pid not in vivos: del self.p[pid]
+        for pid in vivos:
+            try:
+                pr = self.p.get(pid) or self.p.setdefault(pid, psutil.Process(pid))
+                with pr.oneshot():
+                    rss = pr.memory_info().rss
+                    if rss == 0: continue
+                    nombre = pr.name(); cpu = pr.cpu_percent(None) / self.n; uid = pr.uids().real
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+            k = nombre if agrupar else pid
+            e = out.get(k)
+            if e is None:
+                out[k] = dict(nombre=nombre, cpu=cpu, rss=rss, pids=[pid], usuario=self.usuario(uid))
+            else:
+                e["cpu"] += cpu; e["rss"] += rss; e["pids"].append(pid)
+        return list(out.values())
+
+
+# ---------------------------------------------------------------- widgets de dibujo
+class Anillo(QWidget):
+    """Medidor circular de 0 a 100 con valor central."""
+    def __init__(self, base="acc", etiqueta="", tam=104, umbral=True):
+        super().__init__()
+        self.v, self.obj, self.base, self.eti, self.umbral = 0.0, 0.0, base, etiqueta, umbral
+        self.texto = None
+        self.setFixedSize(tam, tam)
+
+    def poner(self, v, texto=None):
+        self.obj = max(0.0, min(100.0, v)); self.texto = texto; self.update()
+
+    def animar(self, dt):
+        d = self.obj - self.v
+        if abs(d) < 0.04:
+            if self.v != self.obj: self.v = self.obj; self.update()
+            return
+        self.v += d * (1 - math.exp(-dt * 11)); self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        s = min(self.width(), self.height()); m = s * 0.11
+        r = QRectF(m, m, s - 2 * m, s - 2 * m)
+        ancho = s * 0.095
+        p.setPen(QPen(q("off"), ancho, Qt.SolidLine, Qt.RoundCap)); p.drawArc(r, 225 * 16, -270 * 16)
+        col = color_uso(self.v, self.base) if self.umbral else q(self.base)
+        if self.v > 0.3:
+            p.setPen(QPen(col, ancho, Qt.SolidLine, Qt.RoundCap)); p.drawArc(r, 225 * 16, int(-270 * 16 * self.v / 100))
+        f = QFont("Inter"); f.setBold(True); f.setPixelSize(int(s * 0.21)); p.setFont(f); p.setPen(q("text"))
+        txt = self.texto if self.texto is not None else f"{self.obj:.0f}%"
+        p.drawText(QRectF(0, s * 0.30, s, s * 0.26), Qt.AlignCenter, txt)
+        if self.eti:
+            f2 = QFont("Inter"); f2.setPixelSize(int(s * 0.115)); p.setFont(f2); p.setPen(q("muted"))
+            p.drawText(QRectF(0, s * 0.56, s, s * 0.18), Qt.AlignCenter, self.eti)
+
+
+class Grafica(QWidget):
+    """Gráfica de área suave con historial; escala fija (porcentaje) o automática (velocidades)."""
+    def __init__(self, series, colores, maximo=100.0, auto=False, fmt=pct, minimo=1.0, alto=110):
+        super().__init__()
+        self.series, self.colores, self.maximo, self.auto, self.fmt, self.minimo = series, colores, maximo, auto, fmt, minimo
+        self.setMinimumHeight(alto)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._mx = None; self._t_ant = 0.0; self._cache = {}
+
+    def animar(self, dt): self.update()
+
+    def techo(self):
+        m = max((max(s) for s in self.series if s), default=0) * 1.15
+        m = max(m, self.minimo)
+        base = 1024 if self.auto else 1                    # velocidades: escalones redondos en KB, MB, GB...
+        u = 1
+        while self.auto and m >= u * 1024: u *= 1024
+        x = m / u
+        e = 10 ** math.floor(math.log10(x))
+        for f in (1, 2, 5, 10):
+            if x <= f * e: return f * e * u
+        return m
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        W, Hh = self.width(), self.height()
+        ahora = time.monotonic()
+        frac = min(1.0, (ahora - RELOJ[0]) / RELOJ[1]) if RELOJ[0] else 1.0     # avance entre muestra y muestra
+        dt = min(0.1, ahora - self._t_ant) if self._t_ant else 0.0; self._t_ant = ahora
+        obj = self.techo() if self.auto else self.maximo
+        if self._mx is None or not self.auto: self._mx = obj
+        else: self._mx += (obj - self._mx) * (1 - math.exp(-dt * (14 if obj > self._mx else 3)))   # sube rápido, baja despacio
+        mx = self._mx
+        p.setPen(QPen(q("line"), 1))
+        for k in range(1, 4):
+            y = int(Hh * k / 4); p.drawLine(0, y, W, y)
+        dx = W / (N_HIST - 1)
+        clave = (RELOJ[0], round(mx, 6), W, Hh)
+        for k, (s, col) in enumerate(zip(self.series, self.colores)):
+            n = len(s)
+            if n < 3: continue
+            yv = lambda v: Hh - 3 - min(v, mx) / mx * (Hh - 8)
+            c = self._cache.get(k)
+            if c is None or c[0] != clave:                              # el historial solo se reconstruye con cada muestra nueva
+                vals = list(s)[:-1]; m_ = len(vals)
+                pts = [QPointF(W - (m_ - 1 - i) * dx, yv(v)) for i, v in enumerate(vals)]
+                path = QPainterPath(pts[0]); ext = [pts[0]] + pts + [pts[-1]]
+                for i in range(1, len(ext) - 2):                        # curva suave Catmull-Rom (sin tramos planos ni rebases)
+                    p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+                    lo, hi = min(p1.y(), p2.y()), max(p1.y(), p2.y())
+                    c1y = min(max(p1.y() + (p2.y() - p0.y()) / 6, lo), hi)
+                    c2y = min(max(p2.y() - (p3.y() - p1.y()) / 6, lo), hi)
+                    path.cubicTo(p1.x() + (p2.x() - p0.x()) / 6, c1y, p2.x() - (p3.x() - p1.x()) / 6, c2y, p2.x(), p2.y())
+                area = QPainterPath(path); area.lineTo(pts[-1].x(), Hh); area.lineTo(pts[0].x(), Hh); area.closeSubpath()
+                c = self._cache[k] = (clave, path, area, pts[-1].y(), vals[-1], list(s)[-1])
+            _, path, area, y_fin, v_a, v_b = c
+            x_fin = W - frac * dx                                       # donde queda la última muestra completa
+            y_cab = yv(v_a + (v_b - v_a) * frac)                        # cabeza interpolada, en el borde derecho
+            c1 = q(col); c1.setAlpha(105); c2 = q(col); c2.setAlpha(0)
+            g = QLinearGradient(0, 0, 0, Hh); g.setColorAt(0, c1); g.setColorAt(1, c2)
+            p.save(); p.translate(-frac * dx, 0)                        # toda la línea se desliza a la izquierda
+            p.setPen(Qt.NoPen); p.setBrush(g); p.drawPath(area)
+            p.setPen(QPen(q(col), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.setBrush(Qt.NoBrush); p.drawPath(path)
+            p.restore()
+            p.setPen(Qt.NoPen); p.setBrush(g)
+            p.drawPolygon([QPointF(x_fin, y_fin), QPointF(W, y_cab), QPointF(W, Hh), QPointF(x_fin, Hh)])
+            p.setPen(QPen(q(col), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)); p.setBrush(Qt.NoBrush)
+            p.drawLine(QPointF(x_fin, y_fin), QPointF(W, y_cab))
+        f = QFont("Inter"); f.setPixelSize(10); p.setFont(f); p.setPen(q("muted"))
+        p.drawText(QRectF(6, 3, 120, 14), Qt.AlignLeft, self.fmt(mx))
+        p.drawText(QRectF(W - 66, Hh - 16, 60, 14), Qt.AlignRight, "ahora")
+        p.drawText(QRectF(6, Hh - 16, 80, 14), Qt.AlignLeft, f"-{SEG_HIST} s")
+
+
+class Nucleos(QWidget):
+    """Una barra vertical por núcleo."""
+    def __init__(self, n):
+        super().__init__()
+        self.v = [0.0] * n; self.obj = [0.0] * n
+        self.setMinimumHeight(150)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    def poner(self, v): self.obj = list(v)
+
+    def animar(self, dt):
+        k = 1 - math.exp(-dt * 11); cambio = False
+        for i, o in enumerate(self.obj):
+            d = o - self.v[i]
+            if abs(d) < 0.04:
+                if self.v[i] != o: self.v[i] = o; cambio = True
+            else: self.v[i] += d * k; cambio = True
+        if cambio: self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        n = len(self.v); W, Hh = self.width(), self.height() - 18
+        gap = 8; bw = (W - gap * (n - 1)) / n
+        f = QFont("Inter"); f.setPixelSize(10); p.setFont(f)
+        for i, v in enumerate(self.v):
+            x = i * (bw + gap)
+            p.setPen(Qt.NoPen); p.setBrush(q("off")); p.drawRoundedRect(QRectF(x, 0, bw, Hh), 5, 5)
+            h = max(4.0, Hh * v / 100)
+            g = QLinearGradient(0, Hh, 0, Hh - h); c = color_uso(v)
+            g.setColorAt(0, c.darker(140)); g.setColorAt(1, c)
+            p.setBrush(g); p.drawRoundedRect(QRectF(x, Hh - h, bw, h), 5, 5)
+            p.setPen(q("muted")); p.drawText(QRectF(x - 4, Hh + 3, bw + 8, 14), Qt.AlignHCenter, str(i + 1))
+
+
+class Barra(QWidget):
+    def __init__(self, base="acc"):
+        super().__init__()
+        self.v, self.obj, self.base = 0.0, 0.0, base
+        self.setFixedHeight(10); self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def poner(self, v): self.obj = max(0.0, min(100.0, v))
+
+    def animar(self, dt):
+        d = self.obj - self.v
+        if abs(d) < 0.04:
+            if self.v != self.obj: self.v = self.obj; self.update()
+            return
+        self.v += d * (1 - math.exp(-dt * 11)); self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); p.setPen(Qt.NoPen)
+        p.setBrush(q("off")); p.drawRoundedRect(self.rect(), 5, 5)
+        if self.v > 0:
+            p.setBrush(color_uso(self.v, self.base))
+            p.drawRoundedRect(QRectF(0, 0, max(10.0, self.width() * self.v / 100), self.height()), 5, 5)
+
+
+# ---------------------------------------------------------------- piezas de interfaz
+def card():
+    f = QFrame(); f.setObjectName("card"); return f
+
+
+def lbl(texto="", nombre="muted", wrap=False):
+    l = QLabel(texto); l.setObjectName(nombre); l.setWordWrap(wrap); return l
+
+
+def pill(texto=""):
+    l = QLabel(texto); l.setObjectName("pill"); return l
+
+
+class Dato(QFrame):
+    """Tarjeta pequeña: valor grande + etiqueta."""
+    def __init__(self, titulo):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QVBoxLayout(self); lay.setContentsMargins(20, 14, 20, 14); lay.setSpacing(0)
+        self.v = QLabel("—"); self.v.setObjectName("medio")
+        lay.addWidget(self.v); lay.addWidget(lbl(titulo))
+
+    def poner(self, t): self.v.setText(t)
+
+
+class Pagina(QScrollArea):
+    def __init__(self, titulo):
+        super().__init__()
+        self.setWidgetResizable(True); self.setFrameShape(QFrame.NoFrame)
+        cont = QWidget(); self.setWidget(cont)
+        self.lay = QVBoxLayout(cont); self.lay.setContentsMargins(26, 22, 26, 22); self.lay.setSpacing(16)
+        h = QLabel(titulo); h.setObjectName("h1"); self.lay.addWidget(h)
+
+    def actualizar(self, m): pass
+
+
+def fila_datos(*datos, lay):
+    f = QHBoxLayout(); f.setSpacing(16)
+    for d in datos: f.addWidget(d, 1)
+    lay.addLayout(f)
+
+
+class TopProcesos(QFrame):
+    def __init__(self, titulo, n=5, base="acc"):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QVBoxLayout(self); lay.setContentsMargins(22, 16, 22, 16); lay.setSpacing(8)
+        lay.addWidget(lbl(titulo.upper(), "muted"))
+        self.f = []
+        for _ in range(n):
+            r = QHBoxLayout(); r.setSpacing(12)
+            nom = QLabel("—"); nom.setMinimumWidth(190)
+            b = Barra(base); val = QLabel(""); val.setMinimumWidth(80); val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            r.addWidget(nom); r.addWidget(b, 1); r.addWidget(val); lay.addLayout(r); self.f.append((nom, b, val))
+
+    def poner(self, items):          # [(nombre, fracción 0-100, texto)]
+        for i, (nom, b, val) in enumerate(self.f):
+            if i < len(items):
+                nom.setText(items[i][0][:26]); b.poner(items[i][1]); val.setText(items[i][2])
+            else:
+                nom.setText("—"); b.poner(0); val.setText("")
+
+
+# ---------------------------------------------------------------- Resumen
+class TarjetaResumen(QFrame):
+    def __init__(self, titulo, izq, grafica):
+        super().__init__()
+        self.setObjectName("card")
+        lay = QVBoxLayout(self); lay.setContentsMargins(20, 16, 20, 14); lay.setSpacing(8)
+        cab = QHBoxLayout(); t = QLabel(titulo); t.setObjectName("h2")
+        self.der = lbl(""); self.der.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        cab.addWidget(t); cab.addStretch(); cab.addWidget(self.der); lay.addLayout(cab)
+        cuerpo = QHBoxLayout(); cuerpo.setSpacing(16)
+        cuerpo.addWidget(izq, 0, Qt.AlignVCenter); cuerpo.addWidget(grafica, 1); lay.addLayout(cuerpo, 1)
+        self.pie = lbl(""); lay.addWidget(self.pie)
+
+
+class Velocidades(QWidget):
+    """Dos cifras grandes apiladas (↓/↑ o lectura/escritura)."""
+    def __init__(self, t1, c1, t2, c2):
+        super().__init__()
+        lay = QVBoxLayout(self); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(6)
+        self.a = QLabel("—"); self.a.setObjectName("medio"); self.b = QLabel("—"); self.b.setObjectName("medio")
+        self.a.setStyleSheet(f"color: {C[c1]};"); self.b.setStyleSheet(f"color: {C[c2]};")
+        lay.addWidget(lbl(t1)); lay.addWidget(self.a); lay.addWidget(lbl(t2)); lay.addWidget(self.b)
+        self.setFixedWidth(116)
+
+    def poner(self, a, b): self.a.setText(a); self.b.setText(b)
+
+
+class PaginaResumen(Pagina):
+    def __init__(self, m):
+        super().__init__("Resumen")
+        self.m = m
+        self.a_cpu, self.a_ram, self.a_gpu = Anillo("acc", "CPU"), Anillo("acc2", "RAM"), Anillo("mor", "GPU")
+        self.v_red = Velocidades("Descarga", "acc2", "Subida", "rosa")
+        self.v_dk = Velocidades("Lectura", "acc", "Escritura", "yel")
+        self.t_cpu = TarjetaResumen("Procesador", self.a_cpu, Grafica([m.cpu], ["acc"]))
+        self.t_ram = TarjetaResumen("Memoria", self.a_ram, Grafica([m.ram, m.swap], ["acc2", "yel"]))
+        self.t_gpu = TarjetaResumen("Tarjeta gráfica", self.a_gpu, Grafica([m.gpu, m.vram], ["mor", "rosa"]))
+        self.t_red = TarjetaResumen("Red", self.v_red, Grafica([m.down, m.up], ["acc2", "rosa"], auto=True, fmt=fv, minimo=100e3))
+        self.t_dk = TarjetaResumen("Discos", self.v_dk, Grafica([m.dr, m.dw], ["acc", "yel"], auto=True, fmt=fv, minimo=1e6))
+        # sensores
+        self.t_sen = card(); sl = QVBoxLayout(self.t_sen); sl.setContentsMargins(20, 16, 20, 14); sl.setSpacing(6)
+        t = QLabel("Sensores"); t.setObjectName("h2"); sl.addWidget(t)
+        self.filas = {}
+        for k, n in (("cpu", "Temperatura CPU"), ("gpu", "Temperatura GPU"), ("nvme", "Temperatura NVMe"),
+                     ("fan", "Ventiladores"), ("carga", "Carga media"), ("proc", "Procesos")):
+            r = QHBoxLayout(); a = lbl(n); b = QLabel("—"); b.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            r.addWidget(a); r.addStretch(); r.addWidget(b); sl.addLayout(r); self.filas[k] = b
+        sl.addStretch()
+        g = QGridLayout(); g.setSpacing(16)
+        for i, w in enumerate((self.t_cpu, self.t_ram, self.t_gpu, self.t_red, self.t_dk, self.t_sen)):
+            g.addWidget(w, i // 2, i % 2)
+        g.setRowStretch(0, 1); g.setRowStretch(1, 1); g.setRowStretch(2, 1)
+        self.lay.addLayout(g, 1)
+
+    def actualizar(self, m):
+        f = m.cpu_freq_txt()
+        self.a_cpu.poner(m.cpu_total); self.t_cpu.der.setText(f)
+        self.t_cpu.pie.setText(m.cpu_modelo.replace("(R)", "").replace("(TM)", "").replace(" 8-Core Processor", "").strip())
+        vm = m.vm; self.a_ram.poner(vm.percent)
+        self.t_ram.der.setText(f"{fb(vm.used)} de {fb(vm.total)}")
+        self.t_ram.pie.setText(f"Disponible {fb(vm.available)}  ·  Intercambio {fb(m.sw.used)} de {fb(m.sw.total)}")
+        g = m.g
+        if g:
+            self.a_gpu.poner(g["util"]); self.t_gpu.der.setText(f"{g['vram'] / 1024:.1f} de {g['vram_tot'] / 1024:.0f} GB VRAM")
+            self.t_gpu.pie.setText(m.gpu_nombre.replace("NVIDIA GeForce ", "") + (f"  ·  {g['pot']:.0f} W" if g["pot"] else ""))
+        else:
+            self.t_gpu.pie.setText("Sin datos de la GPU")
+        self.v_red.poner("↓ " + fv(m.v_down), "↑ " + fv(m.v_up))
+        self.t_red.der.setText(f"Recibido {fb(m.net_tot[0])}"); self.t_red.pie.setText(f"Enviado {fb(m.net_tot[1])} desde el arranque")
+        self.v_dk.poner(fv(m.v_dr), fv(m.v_dw))
+        self.t_dk.pie.setText("  ·  ".join(f"{n} {u}%" for n, u in m.usos_discos()))
+        t = m.temps
+        tf = lambda x: f"{x:.0f} °C" if x is not None else "—"
+        self.filas["cpu"].setText(tf(t.get("cpu"))); self.filas["gpu"].setText(tf(g.get("temp")) if g else "—")
+        self.filas["nvme"].setText(tf(t.get("nvme")))
+        self.filas["fan"].setText("  ".join(f"{int(v)} rpm" for _, v in m.fans[:3]) or "—")
+        la = os.getloadavg(); self.filas["carga"].setText(f"{la[0]:.2f}  {la[1]:.2f}  {la[2]:.2f}")
+        self.filas["proc"].setText(str(m._npids))
+
+
+# ---------------------------------------------------------------- CPU
+class PaginaCPU(Pagina):
+    def __init__(self, m):
+        super().__init__("Procesador")
+        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(22, 18, 22, 16); cl.setSpacing(10)
+        cab = QHBoxLayout(); self.grande = QLabel("—"); self.grande.setObjectName("grande")
+        self.modelo = lbl(""); self.modelo.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        cab.addWidget(self.grande); cab.addStretch(); cab.addWidget(self.modelo); cl.addLayout(cab)
+        self.graf = Grafica([m.cpu], ["acc"], alto=130); cl.addWidget(self.graf, 1)
+        self.lay.addWidget(c, 2)
+        c2 = card(); c2l = QVBoxLayout(c2); c2l.setContentsMargins(22, 16, 22, 14); c2l.setSpacing(8)
+        c2l.addWidget(lbl("USO POR NÚCLEO / HILO"))
+        self.nuc = Nucleos(len(m.cores)); c2l.addWidget(self.nuc)
+        self.lay.addWidget(c2, 2)
+        self.d_f, self.d_t, self.d_n, self.d_l = Dato("Frecuencia"), Dato("Temperatura"), Dato("Núcleos / hilos"), Dato("Encendido")
+        fila_datos(self.d_f, self.d_t, self.d_n, self.d_l, lay=self.lay)
+        self.top = TopProcesos("Procesos que más CPU usan"); self.lay.addWidget(self.top)
+
+    def actualizar(self, m):
+        self.grande.setText(f"{m.cpu_total:.0f} %")
+        self.modelo.setText(m.cpu_modelo.replace("(R)", "").replace("(TM)", ""))
+        self.nuc.poner(m.cores)
+        self.d_f.poner(m.cpu_freq_txt() or "—")
+        t = m.temps.get("cpu"); self.d_t.poner(f"{t:.0f} °C" if t is not None else "—")
+        self.d_n.poner(f"{psutil.cpu_count(logical=False)} / {psutil.cpu_count()}")
+        self.d_l.poner(dur(time.time() - psutil.boot_time()))
+        top = sorted(m.lista_procesos, key=lambda x: -x["cpu"])[:5]
+        self.top.poner([(x["nombre"] + (f"  ×{len(x['pids'])}" if len(x["pids"]) > 1 else ""), min(100, x["cpu"] * 4),
+                         f"{x['cpu']:.1f} %") for x in top])
+
+
+# ---------------------------------------------------------------- Memoria
+class PaginaMemoria(Pagina):
+    def __init__(self, m):
+        super().__init__("Memoria")
+        c = card(); cl = QHBoxLayout(c); cl.setContentsMargins(22, 18, 22, 16); cl.setSpacing(20)
+        iz = QVBoxLayout(); self.anillo = Anillo("acc2", "en uso", 150)
+        self.anillo_sw = Anillo("yel", "intercambio", 110)
+        iz.addWidget(self.anillo, 0, Qt.AlignHCenter); iz.addWidget(self.anillo_sw, 0, Qt.AlignHCenter); iz.addStretch()
+        cl.addLayout(iz)
+        der = QVBoxLayout(); self.grande = QLabel("—"); self.grande.setObjectName("grande")
+        der.addWidget(self.grande); self.graf = Grafica([m.ram, m.swap], ["acc2", "yel"], alto=190); der.addWidget(self.graf, 1)
+        der.addWidget(lbl("Azul: memoria RAM   ·   Amarillo: intercambio (swap / zram)"))
+        cl.addLayout(der, 1); self.lay.addWidget(c, 2)
+        self.d = [Dato(t) for t in ("Usada", "En caché", "Libre", "Disponible")]
+        fila_datos(*self.d, lay=self.lay)
+        self.top = TopProcesos("Aplicaciones que más memoria usan", base="acc2"); self.lay.addWidget(self.top)
+
+    def actualizar(self, m):
+        vm = m.vm
+        self.anillo.poner(vm.percent); self.anillo_sw.poner(m.sw.percent)
+        self.grande.setText(f"{fb(vm.used)} de {fb(vm.total)}")
+        cache = getattr(vm, "cached", 0) + getattr(vm, "buffers", 0)
+        for d, v in zip(self.d, (vm.used, cache, vm.free, vm.available)): d.poner(fb(v))
+        top = sorted(m.lista_procesos, key=lambda x: -x["rss"])[:5]
+        self.top.poner([(x["nombre"] + (f"  ×{len(x['pids'])}" if len(x["pids"]) > 1 else ""), x["rss"] / vm.total * 100 * 3,
+                         fb(x["rss"])) for x in top])
+
+
+# ---------------------------------------------------------------- GPU
+class PaginaGPU(Pagina):
+    def __init__(self, m):
+        super().__init__("Tarjeta gráfica")
+        c = card(); cl = QHBoxLayout(c); cl.setContentsMargins(22, 18, 22, 16); cl.setSpacing(20)
+        iz = QVBoxLayout(); self.a_u = Anillo("mor", "uso", 150); self.a_v = Anillo("rosa", "VRAM", 110)
+        iz.addWidget(self.a_u, 0, Qt.AlignHCenter); iz.addWidget(self.a_v, 0, Qt.AlignHCenter); iz.addStretch(); cl.addLayout(iz)
+        der = QVBoxLayout(); self.nombre = QLabel("—"); self.nombre.setObjectName("grande")
+        der.addWidget(self.nombre); self.graf = Grafica([m.gpu, m.vram], ["mor", "rosa"], alto=190); der.addWidget(self.graf, 1)
+        der.addWidget(lbl("Morado: uso de la GPU   ·   Rosa: memoria de vídeo (VRAM)"))
+        cl.addLayout(der, 1); self.lay.addWidget(c, 2)
+        self.d = {k: Dato(t) for k, t in (("temp", "Temperatura"), ("pot", "Consumo"), ("r_gpu", "Reloj del núcleo"),
+                                          ("r_mem", "Reloj de memoria"), ("fan", "Ventilador"), ("ps", "Estado de energía"))}
+        ks = list(self.d.values())
+        fila_datos(*ks[:3], lay=self.lay); fila_datos(*ks[3:], lay=self.lay)
+        self.lay.addStretch()
+
+    def actualizar(self, m):
+        g = m.g
+        if not g:
+            self.nombre.setText("Sin datos (nvidia-smi)"); return
+        self.nombre.setText(m.gpu_nombre.replace("NVIDIA GeForce ", ""))
+        self.a_u.poner(g["util"]); self.a_v.poner(g["vram_pct"], f"{g['vram'] / 1024:.1f} GB")
+        f = lambda x, u: f"{x:.0f} {u}" if x is not None else "—"
+        self.d["temp"].poner(f(g["temp"], "°C"))
+        self.d["pot"].poner(f"{g['pot']:.0f} / {g['pot_lim']:.0f} W" if g["pot"] is not None and g["pot_lim"] else "—")
+        self.d["r_gpu"].poner(f(g["r_gpu"], "MHz")); self.d["r_mem"].poner(f(g["r_mem"], "MHz"))
+        self.d["fan"].poner(f(g["fan"], "%")); self.d["ps"].poner(g["pstate"])
+
+
+# ---------------------------------------------------------------- Discos
+class PaginaDiscos(Pagina):
+    def __init__(self, m):
+        super().__init__("Discos")
+        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(22, 18, 22, 16); cl.setSpacing(8)
+        cab = QHBoxLayout(); self.v = Velocidades("Lectura", "acc", "Escritura", "yel")
+        cab.addWidget(self.v); self.graf = Grafica([m.dr, m.dw], ["acc", "yel"], auto=True, fmt=fv, minimo=1e6, alto=150)
+        cab.addWidget(self.graf, 1); cl.addLayout(cab); self.lay.addWidget(c, 2)
+        self.contenedor = QVBoxLayout(); self.contenedor.setSpacing(12); self.lay.addLayout(self.contenedor)
+        self.tarjetas = {}
+        self.lay.addStretch()
+
+    def actualizar(self, m):
+        self.v.poner(fv(m.v_dr), fv(m.v_dw))
+        for punto, nombre, dev, uso in m.discos():
+            if punto not in self.tarjetas:
+                c = card(); l = QVBoxLayout(c); l.setContentsMargins(22, 14, 22, 14); l.setSpacing(6)
+                cab = QHBoxLayout(); t = QLabel(nombre); t.setObjectName("h2"); sub = lbl(f"{punto}   ·   {dev}")
+                info = lbl(""); info.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                cab.addWidget(t); cab.addWidget(sub); cab.addStretch(); cab.addWidget(info); l.addLayout(cab)
+                b = Barra(); l.addWidget(b); self.contenedor.addWidget(c); self.tarjetas[punto] = (b, info)
+            b, info = self.tarjetas[punto]
+            b.poner(uso.percent); info.setText(f"{fb(uso.used)} de {fb(uso.total)}  ·  {uso.percent:.0f}%  ·  libre {fb(uso.free)}")
+
+
+# ---------------------------------------------------------------- Red
+class PaginaRed(Pagina):
+    def __init__(self, m):
+        super().__init__("Red")
+        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(22, 18, 22, 16); cl.setSpacing(10)
+        fila = QHBoxLayout(); self.dn = QLabel("↓ —"); self.dn.setObjectName("grande"); self.dn.setStyleSheet(f"color: {C['acc2']};")
+        self.upl = QLabel("↑ —"); self.upl.setObjectName("grande"); self.upl.setStyleSheet(f"color: {C['rosa']};")
+        fila.addWidget(self.dn); fila.addSpacing(30); fila.addWidget(self.upl); fila.addStretch(); cl.addLayout(fila)
+        self.graf = Grafica([m.down, m.up], ["acc2", "rosa"], auto=True, fmt=fv, minimo=100e3, alto=190)
+        cl.addWidget(self.graf, 1); self.lay.addWidget(c, 2)
+        self.d = [Dato(t) for t in ("Conexión", "Dirección IP", "Velocidad del enlace")]
+        self.d2 = [Dato(t) for t in ("Recibido (desde el arranque)", "Enviado (desde el arranque)")]
+        fila_datos(*self.d, lay=self.lay); fila_datos(*self.d2, lay=self.lay)
+        self.lay.addStretch()
+
+    def actualizar(self, m):
+        self.dn.setText("↓ " + fv(m.v_down)); self.upl.setText("↑ " + fv(m.v_up))
+        nic = m.interfaz_activa()
+        if nic:
+            nombre, ip, vel = nic
+            self.d[0].poner(nombre); self.d[1].poner(ip or "—"); self.d[2].poner(f"{vel} Mb/s" if vel else "—")
+        self.d2[0].poner(fb(m.net_tot[0])); self.d2[1].poner(fb(m.net_tot[1]))
+
+
+# ---------------------------------------------------------------- Procesos
+class Item(QTableWidgetItem):
+    def __init__(self, texto, clave):
+        super().__init__(texto); self.clave = clave
+
+    def __lt__(self, o): return self.clave < o.clave
+
+
+class PaginaProcesos(Pagina):
+    def __init__(self, m):
+        super().__init__("Procesos")
+        self.m = m
+        barra = QHBoxLayout(); barra.setSpacing(10)
+        self.busca = QLineEdit(); self.busca.setPlaceholderText("Buscar por nombre…"); self.busca.textChanged.connect(lambda _: self.actualizar(self.m, forzar=True))
+        self.agrupar = QCheckBox("Agrupar por aplicación"); self.agrupar.setChecked(True)
+        self.agrupar.toggled.connect(lambda _: self.actualizar(self.m, forzar=True))
+        self.b_fin = QPushButton("Finalizar"); self.b_forzar = QPushButton("Forzar cierre"); self.b_forzar.setObjectName("peligro")
+        self.b_fin.clicked.connect(lambda: self.matar(signal.SIGTERM)); self.b_forzar.clicked.connect(lambda: self.matar(signal.SIGKILL))
+        barra.addWidget(self.busca, 1); barra.addWidget(self.agrupar); barra.addWidget(self.b_fin); barra.addWidget(self.b_forzar)
+        self.lay.addLayout(barra)
+        self.t = QTableWidget(0, 5); self.t.setHorizontalHeaderLabels(["Nombre", "CPU", "Memoria", "Procesos / PID", "Usuario"])
+        self.t.setSelectionBehavior(QAbstractItemView.SelectRows); self.t.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.t.setEditTriggers(QAbstractItemView.NoEditTriggers); self.t.verticalHeader().setVisible(False)
+        self.t.setShowGrid(False); self.t.setSortingEnabled(True); self.t.setMinimumHeight(420)
+        h = self.t.horizontalHeader(); h.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter); h.setSectionResizeMode(0, QHeaderView.Stretch)
+        for i in (1, 2, 3, 4): h.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        self.t.sortByColumn(1, Qt.DescendingOrder)
+        c = card(); cl = QVBoxLayout(c); cl.setContentsMargins(12, 8, 12, 8); cl.addWidget(self.t)
+        self.lay.addWidget(c, 1)
+        self.nota = lbl("Memoria = RSS (la que cada proceso tiene en RAM; las partes compartidas se cuentan en cada uno). "
+                        "«Finalizar» pide al programa que se cierre; «Forzar cierre» lo mata al instante.", wrap=True)
+        self.lay.addWidget(self.nota)
+        self.sel_pids = []; self.ultima = 0
+        self.t.itemSelectionChanged.connect(self.selec)
+
+    def selec(self):
+        r = self.t.currentRow()
+        it = self.t.item(r, 0) if r >= 0 else None
+        self.sel_pids = list(it.pids) if it is not None and hasattr(it, "pids") else []
+        self.b_fin.setEnabled(bool(self.sel_pids)); self.b_forzar.setEnabled(bool(self.sel_pids))
+
+    def actualizar(self, m, forzar=False):
+        if time.monotonic() - self.ultima < 1.8 and not forzar: return
+        self.ultima = time.monotonic()
+        datos = m.leer_procesos(self.agrupar.isChecked())
+        filtro = self.busca.text().strip().lower()
+        if filtro: datos = [d for d in datos if filtro in d["nombre"].lower()]
+        marca = self.sel_pids[0] if self.sel_pids else None
+        orden = (self.t.horizontalHeader().sortIndicatorSection(), self.t.horizontalHeader().sortIndicatorOrder())
+        barra = self.t.verticalScrollBar().value()
+        self.t.setSortingEnabled(False); self.t.setUpdatesEnabled(False)
+        self.t.setRowCount(len(datos)); fila_sel = -1
+        for i, d in enumerate(datos):
+            n = len(d["pids"])
+            it0 = Item(d["nombre"], d["nombre"].lower()); it0.pids = d["pids"]
+            self.t.setItem(i, 0, it0)
+            self.t.setItem(i, 1, Item(f"{d['cpu']:.1f} %", d["cpu"]))
+            self.t.setItem(i, 2, Item(fb(d["rss"]), d["rss"]))
+            self.t.setItem(i, 3, Item(f"×{n}" if n > 1 else str(d["pids"][0]), n if n > 1 else d["pids"][0]))
+            self.t.setItem(i, 4, Item(d["usuario"], d["usuario"]))
+            for c in (1, 2, 3): self.t.item(i, c).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.t.setSortingEnabled(True); self.t.sortByColumn(*orden)
+        if marca is not None:
+            for r in range(self.t.rowCount()):
+                if marca in self.t.item(r, 0).pids: self.t.selectRow(r); break
+        self.t.verticalScrollBar().setValue(barra); self.t.setUpdatesEnabled(True)
+        self.selec()
+
+    def matar(self, sig):
+        pids = list(self.sel_pids)
+        if not pids: return
+        nombre = self.t.item(self.t.currentRow(), 0).text()
+        accion = "Finalizar" if sig == signal.SIGTERM else "Forzar el cierre de"
+        r = QMessageBox.question(self, "Recursos", f"{accion} «{nombre}»" + (f" ({len(pids)} procesos)" if len(pids) > 1 else "") + "?")
+        if r != QMessageBox.Yes: return
+        fallos = 0
+        for pid in pids:
+            try: os.kill(pid, sig)
+            except ProcessLookupError: pass
+            except PermissionError: fallos += 1
+        if fallos: QMessageBox.warning(self, "Recursos", f"No tengo permiso para cerrar {fallos} proceso(s) (son de otro usuario).")
+        QTimer.singleShot(600, lambda: self.actualizar(self.m, forzar=True))
+
+
+# ---------------------------------------------------------------- ayudas de datos (añadidas a Muestreo)
+def _leer_freq(self):
+    try:
+        f = psutil.cpu_freq()
+        return f"{f.current / 1000:.2f} GHz" if f and f.current else ""
+    except Exception:
+        return ""
+
+
+def _leer_discos(self):
+    vistos, out = set(), []
+    for p in psutil.disk_partitions(all=False):
+        if p.device in vistos or p.fstype in ("squashfs", "tmpfs"): continue
+        if not (p.mountpoint == "/" or p.mountpoint.startswith("/mnt/")): continue
+        try: u = psutil.disk_usage(p.mountpoint)
+        except OSError: continue
+        vistos.add(p.device)
+        nombre = "Sistema" if p.mountpoint == "/" else os.path.basename(p.mountpoint)
+        out.append((p.mountpoint, nombre, os.path.basename(p.device), u))
+    return out
+
+
+def _usos_discos(self): return [(n, f"{u.percent:.0f}") for _, n, _, u in self._discos_c]
+
+
+def _discos(self): return self._discos_c
+
+
+def _cpu_freq_txt(self): return self._freq
+
+
+def _leer_nic(self):
+    st = psutil.net_if_stats(); ad = psutil.net_if_addrs()
+    mejor = None
+    for k, s in st.items():
+        if k == "lo" or not s.isup: continue
+        ip = next((a.address for a in ad.get(k, []) if a.family == socket.AF_INET), "")
+        if ip and (mejor is None or k.startswith(("en", "eth"))): mejor = (k, ip, s.speed)
+    return mejor
+
+
+Muestreo._leer_freq = _leer_freq
+Muestreo._leer_discos = _leer_discos
+Muestreo._leer_nic = _leer_nic
+Muestreo.cpu_freq_txt = _cpu_freq_txt
+Muestreo.discos = _discos
+Muestreo.usos_discos = _usos_discos
+Muestreo.interfaz_activa = lambda self: self._nic
+Muestreo.lista_procesos = []
+Muestreo.leer_procesos = lambda self, agrupar=True: self._pr.leer(agrupar)
+
+
+# ---------------------------------------------------------------- ventana
+class Logo(QWidget):
+    def __init__(self):
+        super().__init__(); self.setFixedSize(30, 30); self.r = QSvgRenderer(LOGO) if os.path.exists(LOGO) else None
+
+    def paintEvent(self, _):
+        if self.r: p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); self.r.render(p, QRectF(0, 0, 30, 30))
+
+
+class Ventana(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("raiz"); self.setWindowTitle("Recursos")
+        self.setWindowIcon(QIcon.fromTheme("utilities-system-monitor"))
+        self.m = Muestreo(); self.m._pr = Procesos(); self.proc_t = 0
+        raiz = QHBoxLayout(self); raiz.setContentsMargins(0, 0, 0, 0); raiz.setSpacing(0)
+        lat = QWidget(); lat.setObjectName("lateral"); lat.setFixedWidth(210)
+        ll = QVBoxLayout(lat); ll.setContentsMargins(14, 18, 14, 18); ll.setSpacing(4)
+        cab = QHBoxLayout(); cab.setContentsMargins(6, 0, 0, 14); cab.setSpacing(10)
+        t = QLabel("Recursos"); t.setObjectName("h2"); t.setStyleSheet("font-size: 15pt;")
+        cab.addWidget(Logo()); cab.addWidget(t); cab.addStretch(); ll.addLayout(cab)
+        self.pag = QStackedWidget(); self.navs = []
+        self.paginas = [("Resumen", PaginaResumen(self.m)), ("Procesador", PaginaCPU(self.m)), ("Memoria", PaginaMemoria(self.m)),
+                        ("Gráfica", PaginaGPU(self.m)), ("Discos", PaginaDiscos(self.m)), ("Red", PaginaRed(self.m)),
+                        ("Procesos", PaginaProcesos(self.m))]
+        for i, (nom, w) in enumerate(self.paginas):
+            self.pag.addWidget(w)
+            b = QPushButton(nom); b.setCheckable(True); b.setProperty("nav", True); b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, i=i: self.ir(i)); ll.addWidget(b); self.navs.append(b)
+        ll.addStretch()
+        self.pie = lbl("", wrap=True); ll.addWidget(self.pie)
+        raiz.addWidget(lat); raiz.addWidget(self.pag, 1)
+        self.t = QTimer(self); self.t.setInterval(1000 // MUESTRAS_S); self.t.timeout.connect(self.tic)
+        fps = 60
+        try: fps = int(self.screen().refreshRate() or 60)
+        except Exception: pass
+        self.anim = QTimer(self); self.anim.setTimerType(Qt.PreciseTimer)
+        self.anim.setInterval(round(1000 / 60))        # 60 cuadros/s: fluido sin gastar de más
+        self.anim.timeout.connect(self.cuadro)
+        self._ult = time.monotonic(); self._cache = {}; self._cache_t = 0.0
+        self.resize(1160, 800); self.setMinimumSize(960, 680)
+        self.ir(0); self.t.start(); self.anim.start()
+
+    def ir(self, i):
+        self.pag.setCurrentIndex(i)
+        for k, b in enumerate(self.navs): b.setChecked(k == i)
+        self.tic(solo_pagina=True)
+
+    def cuadro(self):
+        """Un fotograma de animación: desliza gráficas, anillos y barras de la página visible."""
+        ahora = time.monotonic(); dt = min(0.1, ahora - self._ult); self._ult = ahora
+        if not self.isVisible() or self.isMinimized(): return
+        if not self.isActiveWindow():                                   # segundo plano: ~20 cuadros/s para no gastar CPU
+            self._salto = (getattr(self, "_salto", 0) + 1) % 3
+            if self._salto: return
+        w = self.pag.currentWidget()
+        if w not in self._cache or ahora - self._cache_t > 1.0:         # las tarjetas de Discos se crean sobre la marcha
+            self._cache[w] = w.findChildren(Grafica) + w.findChildren(Nucleos) + w.findChildren(Anillo) + w.findChildren(Barra)
+            self._cache_t = ahora
+        for x in self._cache[w]: x.animar(dt)
+
+    def tic(self, solo_pagina=False):
+        if not self.isVisible() or self.isMinimized(): return
+        m = self.m
+        if not solo_pagina: m.paso()
+        w = self.pag.currentWidget()
+        if not isinstance(w, PaginaProcesos) and time.monotonic() - self.proc_t > 2.0 and isinstance(w, (PaginaCPU, PaginaMemoria)):
+            m.lista_procesos = m._pr.leer(True); self.proc_t = time.monotonic()
+        w.actualizar(m)
+        self.pie.setText(f"{socket.gethostname()}\nEncendido {dur(time.time() - psutil.boot_time())}")
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion"); app.setStyleSheet(QSS); app.setDesktopFileName("cachy-recursos")
+    w = Ventana(); w.show()
+    sys.exit(app.exec())

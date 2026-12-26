@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Luces
+Comment=Color y efectos RGB con OpenRGB
+Exec=@HOME@/.local/bin/cachy-luces
+Icon=cachy-luces
+Categories=Utility;Settings;

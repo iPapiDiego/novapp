@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Audio
+Comment=Calidad, volumen y latencia del audio
+Exec=@HOME@/.local/bin/cachy-audio
+Icon=cachy-audio
+Categories=AudioVideo;Audio;Settings;

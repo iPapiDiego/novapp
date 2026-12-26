@@ -1,0 +1,14 @@
+[Unit]
+Description=Reglas automáticas de Luces (juegos, horarios y temperatura)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/luces-servicio
+# el OpenRGB que abra debe seguir vivo aunque se reinicie el servicio
+KillMode=process
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

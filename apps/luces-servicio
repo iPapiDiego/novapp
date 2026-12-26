@@ -1,0 +1,8 @@
+#!/usr/bin/python3 -I
+# Aplica las reglas de Luces (juegos, horarios, temperatura) aunque la app esté cerrada.
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/luces"))
+import nucleo
+
+if __name__ == "__main__":
+    nucleo.servicio()

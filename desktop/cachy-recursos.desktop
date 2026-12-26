@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Recursos
+Comment=CPU, memoria, GPU, discos, red y procesos
+Exec=@HOME@/.local/bin/cachy-recursos
+Icon=cachy-recursos
+Categories=System;Monitor;
