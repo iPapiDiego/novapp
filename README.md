@@ -9,15 +9,17 @@
 Apps sencillas y bonitas para tu sonido, tu equipo, tus juegos, Proton y tus luces.<br>
 Hechas para **CachyOS + KDE Plasma** · Código abierto
 
+<a href="https://github.com/iPapiDiego/novapp/archive/refs/heads/main.zip"><img src="https://img.shields.io/badge/⬇_Descargar_Novapp-2fd9bd?style=for-the-badge" height="44" alt="Descargar Novapp"></a>
+
 <img src="capturas/launcher.png" width="720" alt="Novapp: el centro desde donde se instala todo">
 
 </div>
 
 ## 🚀 Instalar en 3 pasos
 
-1. Arriba en esta página, pulsa **Code → Download ZIP**.
+1. Pulsa **[Descargar Novapp](https://github.com/iPapiDiego/novapp/archive/refs/heads/main.zip)**.
 2. Descomprime el archivo.
-3. Haz doble clic en **Instalar**.
+3. Haz doble clic en **Instalar**. Si el sistema pregunta, elige **Ejecutar**.
 
 Se abre **Novapp**. Elige las apps que quieras y pulsa **Instalar**.
 Si falta algún programa, te avisa y el sistema te pide tu contraseña.
