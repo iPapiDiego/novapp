@@ -1,5 +1,5 @@
 """Qué apps hay y qué necesita cada una (sin interfaz). Para añadir una app basta con ponerla aquí."""
-import os, subprocess
+import glob, os, subprocess
 
 H = os.path.expanduser("~")
 BASE = ["python", "pyside6"]          # lo que necesitan todas
@@ -47,3 +47,13 @@ def datos_distro(ruta="/etc/os-release"):
     except OSError:
         pass
     return datos.get("NAME", "Linux"), datos.get("LOGO") or f"distributor-logo-{datos.get('ID', 'linux')}"
+
+
+def icono_menu(casa=H, carpetas=("/usr/share/icons", "/usr/share/pixmaps")):
+    """Ruta del logo de la distro, o del icono propio. Con ruta, el menú no depende de su caché de iconos."""
+    logo = glob.escape(datos_distro()[1])
+    for tipo in ("svg", "png"):
+        for c in carpetas:
+            hay = sorted(glob.glob(f"{c}/**/{logo}.{tipo}", recursive=True))
+            if hay: return hay[0]
+    return f"{casa}/.local/share/icons/hicolor/scalable/apps/cachy-launcher.svg"

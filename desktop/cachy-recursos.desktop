@@ -3,5 +3,5 @@ Type=Application
 Name=Recursos
 Comment=CPU, memoria, GPU, discos, red y procesos
 Exec=@HOME@/.local/bin/cachy-recursos
-Icon=cachy-recursos
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/cachy-recursos.svg
 Categories=System;Monitor;

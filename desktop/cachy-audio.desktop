@@ -3,5 +3,5 @@ Type=Application
 Name=Audio
 Comment=Calidad, volumen y latencia del audio
 Exec=@HOME@/.local/bin/cachy-audio
-Icon=cachy-audio
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/cachy-audio.svg
 Categories=AudioVideo;Audio;Settings;

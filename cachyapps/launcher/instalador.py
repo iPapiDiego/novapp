@@ -1,7 +1,7 @@
 """Copia y quita las apps en la carpeta del usuario (sin root y sin interfaz)."""
 import glob, os, shutil, subprocess, sys, time
 from ..comun.archivos import escribir_json, leer_json
-from .catalogo import APPS, H
+from .catalogo import APPS, H, icono_menu
 
 # carpeta del repositorio -> destino dentro de la carpeta personal
 DESTINOS = {"bin": ".local/bin", "iconos": ".local/share/icons/hicolor/scalable/apps",
@@ -29,7 +29,9 @@ def destino(rel, casa=H):
 def copiar(repo, rel, casa, nuestros):
     origen, fin = f"{repo}/{rel}", destino(rel, casa)
     with open(origen, "rb") as f: datos = f.read()
-    if rel.startswith("desktop/"): datos = datos.replace(b"@HOME@", casa.encode())
+    if rel.startswith("desktop/"):
+        datos = datos.replace(b"@HOME@", casa.encode())
+        if b"@ICONO@" in datos: datos = datos.replace(b"@ICONO@", icono_menu(casa).encode())
     if os.path.exists(fin):
         with open(fin, "rb") as f:
             if f.read() == datos: return

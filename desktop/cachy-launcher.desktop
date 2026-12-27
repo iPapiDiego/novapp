@@ -3,5 +3,5 @@ Type=Application
 Name=Novapp
 Comment=Instala, abre y actualiza tus apps
 Exec=@HOME@/.local/bin/cachy-launcher
-Icon=cachy-launcher
+Icon=@ICONO@
 Categories=Utility;Settings;

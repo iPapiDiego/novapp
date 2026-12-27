@@ -3,5 +3,5 @@ Type=Application
 Name=MangoHud
 Comment=Configura el HUD de tus juegos
 Exec=@HOME@/.local/bin/cachy-mangohud
-Icon=cachy-mangohud
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/cachy-mangohud.svg
 Categories=Game;Settings;
