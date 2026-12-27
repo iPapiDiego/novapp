@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# Monitor de recursos
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/cachyos-apps"))
+from cachyapps.recursos.app import main
+
+sys.exit(main())

@@ -3,7 +3,7 @@ Description=Reaplica las luces al despertar
 PartOf=graphical-session.target
 
 [Service]
-ExecStart=%h/.local/bin/luces-reanudar
+ExecStart=%h/.local/bin/cachy-luces-reanudar
 Restart=on-failure
 
 [Install]

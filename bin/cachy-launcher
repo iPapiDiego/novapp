@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# Novapp
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/cachyos-apps"))
+from cachyapps.launcher.app import main
+
+sys.exit(main())

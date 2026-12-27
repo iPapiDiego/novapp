@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# Reglas automáticas de Luces
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/cachyos-apps"))
+from cachyapps.luces.servicio import servicio
+
+sys.exit(servicio())

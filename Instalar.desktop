@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Instalar
+Comment=Instala Novapp
+Exec=sh -c "exec \\"\\$(dirname \\"\\$0\\")/instalar-facil.sh\\"" %k
+Icon=system-software-install
+Terminal=false

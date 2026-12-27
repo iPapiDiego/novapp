@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# Configurador de MangoHud
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/cachyos-apps"))
+from cachyapps.mangohud.app import main
+
+sys.exit(main())

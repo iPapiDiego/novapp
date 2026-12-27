@@ -1,34 +1,82 @@
-# Apps para CachyOS + KDE
+<div align="center">
 
-Cuatro apps pequeñas con el mismo estilo oscuro.
+<img src="iconos/cachy-launcher.svg" width="96" alt="">
 
-| App | Para qué |
-|---|---|
-| **Audio** | Calidad (bits y frecuencia), volumen y latencia de tu salida y micrófono |
-| **Recursos** | CPU, memoria, GPU, discos, red y procesos en vivo |
-| **MangoHud** | Elegir qué muestra el HUD de tus juegos, con vista previa |
-| **Luces** | Color, efectos, ambientes y automatizaciones RGB (usa OpenRGB) |
+# Novapp
 
-## Instalar
+**Usa Linux sin pelearte con comandos.**
+
+Apps sencillas y bonitas para tu sonido, tu equipo, tus juegos y tus luces.<br>
+Hechas para **CachyOS + KDE Plasma** · Código abierto
+
+<img src="capturas/launcher.png" width="720" alt="Novapp: el centro desde donde se instala todo">
+
+</div>
+
+## 🚀 Instalar en 3 pasos
+
+1. Arriba en esta página, pulsa **Code → Download ZIP**.
+2. Descomprime el archivo.
+3. Haz doble clic en **Instalar**.
+
+Se abre **Novapp**. Elige las apps que quieras y pulsa **Instalar**.
+Si falta algún programa, te avisa y el sistema te pide tu contraseña.
+
+## ✨ Las apps
+
+### 🎧 Audio
+Calidad, volumen y latencia de tus auriculares y tu micrófono, con el sonido en vivo.
+
+<img src="capturas/audio.png" width="720" alt="App Audio">
+
+### 📊 Recursos
+Procesador, memoria, gráfica, discos, red y programas abiertos, todo de un vistazo.
+
+<img src="capturas/recursos.png" width="720" alt="App Recursos">
+
+### 🎮 MangoHud
+Elige qué ves en pantalla mientras juegas y míralo antes de guardar.
+
+<img src="capturas/mangohud.png" width="720" alt="App MangoHud">
+
+### 🌈 Luces
+Colores y efectos para todo tu equipo, con ambientes y horarios.
+
+<img src="capturas/luces.png" width="720" alt="App Luces">
+
+## 🔄 Actualizar y quitar
+
+Todo desde **Novapp**: busca novedades al abrirse, **Actualizar todo** las instala
+y **Quitar** elimina la app que ya no quieras. Tus ajustes se conservan.
+
+## 💡 Bueno saberlo
+
+- De momento se han probado en **un solo equipo** (CPU AMD, gráfica NVIDIA).
+- La gráfica en Recursos y la temperatura de GPU en Luces solo funcionan con NVIDIA.
+- Al cambiar la calidad en Audio, el sonido se corta unos segundos.
+- Luces usa OpenRGB y escribe en tu hardware: úsala bajo tu responsabilidad.
+  Para RAM y placa puede hacer falta el módulo `i2c-dev`.
+- Las fotos de los aparatos no vienen incluidas: clic derecho en una tarjeta para poner la tuya.
+
+## ❤️ Nuestra filosofía
+
+- **Para las personas:** nada de comandos para usarlo.
+- **Ligeras y fluidas:** gastan poco.
+- **Sin romper nada:** piden permiso antes de cambiar el sistema.
+- **Abiertas:** léelas, cámbialas y compártelas.
+
+## 🛠️ Para quien programa
 
 ```bash
-git clone https://github.com/iPapiDiego/cachyos-apps.git
-cd cachyos-apps
-./install.sh
+git clone https://github.com/iPapiDiego/novapp.git
+cd novapp
+./install.sh            # todo · ./install.sh audio luces · ./uninstall.sh
 ```
 
-Si faltan paquetes, el instalador te dice el comando. Para quitarlas: `./uninstall.sh`.
+Antes de tocar el código, lee [`CLAUDE.md`](CLAUDE.md): son las reglas del proyecto.
 
-## Qué esperar en otro equipo
-
-- Probado en **un solo equipo**: CachyOS, KDE Plasma 6 (Wayland), CPU AMD y GPU NVIDIA.
-- La gráfica en **Recursos** y la temperatura de GPU en **Luces** solo funcionan con NVIDIA.
-- **Audio** usa tus dispositivos predeterminados (se leen al abrir). Aplicar reinicia el sonido unos segundos.
-- **Luces** depende de lo que OpenRGB detecte. Para RAM y placa puede hacer falta el módulo `i2c-dev`
-  (ver la documentación de OpenRGB). Úsalo bajo tu responsabilidad: escribe en tu hardware.
-- Las fotos de los aparatos no vienen incluidas: clic derecho en una tarjeta para poner la tuya.
-- Para aplicar luces al encender, guarda un perfil y pulsa **Usar al encender**.
+**Lo que viene:** más apps y más distros.
 
 ## Licencia
 
-MIT. OpenRGB y MangoHud son proyectos aparte, con sus propias licencias; aquí no se incluye su código.
+[MIT](LICENSE). OpenRGB y MangoHud son proyectos aparte, con sus propias licencias.

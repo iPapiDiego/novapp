@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# Control de luces RGB
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/cachyos-apps"))
+from cachyapps.luces.app import main
+
+sys.exit(main())
