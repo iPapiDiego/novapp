@@ -16,7 +16,7 @@ Estructura:
 
 ```
 bin/                 arranques cortos, uno por app
-cachyapps/comun/     tema, estilo base, widgets y archivos compartidos
+cachyapps/comun/     tema, estilo base, widgets, iconos, animaciones y archivos compartidos
 cachyapps/<app>/     una carpeta por app (app.py es la ventana principal)
 cachyapps/launcher/  Novapp; catalogo.py lista las apps y sus paquetes
 instalar.py          lo que ejecutan install.sh y uninstall.sh

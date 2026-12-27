@@ -11,6 +11,8 @@ APPS = {
                      paquetes=["python-psutil"]),
     "mangohud": dict(nombre="MangoHud", texto="Elige qué ves en pantalla mientras juegas",
                      paquetes=["mangohud", "vulkan-tools"]),
+    "proton": dict(nombre="Proton", texto="Instala y actualiza GE-Proton, Proton-CachyOS y DW-Proton",
+                   paquetes=[]),
     "luces": dict(nombre="Luces", texto="Colores, efectos y automatizaciones RGB",
                   paquetes=["openrgb", "pacman-contrib"],
                   extra=["bin/cachy-luces-servicio", "bin/cachy-luces-reanudar", "servicios/cachy-luces.service",

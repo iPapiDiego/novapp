@@ -6,7 +6,7 @@
 
 **Usa Linux sin pelearte con comandos.**
 
-Apps sencillas y bonitas para tu sonido, tu equipo, tus juegos y tus luces.<br>
+Apps sencillas y bonitas para tu sonido, tu equipo, tus juegos, Proton y tus luces.<br>
 Hechas para **CachyOS + KDE Plasma** · Código abierto
 
 <img src="capturas/launcher.png" width="720" alt="Novapp: el centro desde donde se instala todo">
@@ -43,6 +43,11 @@ Elige qué ves en pantalla mientras juegas y míralo antes de guardar.
 Colores y efectos para todo tu equipo, con ambientes y horarios.
 
 <img src="capturas/luces.png" width="720" alt="App Luces">
+
+### 🚀 Proton
+Instala y actualiza GE-Proton, Proton-CachyOS y DW-Proton para Steam, ve qué juego usa cada uno y lee las notas de cada versión.
+
+<img src="capturas/proton.png" width="720" alt="App Proton">
 
 ## 🔄 Actualizar y quitar
 

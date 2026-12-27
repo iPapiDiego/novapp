@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Proton
+Comment=Instala y actualiza versiones de Proton para Steam
+Exec=@HOME@/.local/bin/cachy-proton
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/cachy-proton.svg
+Categories=Game;Utility;
