@@ -1,21 +1,9 @@
 """Qué hay instalado en Steam y qué juegos usa cada versión (sin interfaz)."""
 import glob, os, re, subprocess
 
-H = os.path.expanduser("~")
-RAICES = [f"{H}/.local/share/Steam", f"{H}/.steam/root", f"{H}/.var/app/com.valvesoftware.Steam/data/Steam"]
+from ..comun.steam import leer, nombres_instalados, raiz
+
 SISTEMA = "/usr/share/steam/compatibilitytools.d"
-
-
-def raiz(candidatas=RAICES):
-    """Carpeta de Steam; None si no está instalado o no se ha abierto nunca."""
-    return next((r for r in candidatas if os.path.isdir(f"{r}/config")), None)
-
-
-def leer(ruta):
-    try:
-        with open(ruta, encoding="utf-8", errors="ignore") as f: return f.read()
-    except OSError:
-        return ""
 
 
 def nombre_interno(carpeta):
@@ -34,13 +22,7 @@ def instaladas(steam, sistema=SISTEMA):
 
 
 def nombres_de_juegos(steam):
-    nombres = {"0": "todos los demás juegos (opción general)"}
-    bibliotecas = {steam, *re.findall(r'"path"\s+"([^"]+)"', leer(f"{steam}/steamapps/libraryfolders.vdf"))}
-    for b in bibliotecas:
-        for a in glob.glob(f"{glob.escape(b)}/steamapps/appmanifest_*.acf"):
-            t = leer(a); i = re.search(r'"appid"\s+"(\d+)"', t); n = re.search(r'"name"\s+"([^"]*)"', t)
-            if i and n: nombres[i[1]] = n[1]
-    return nombres
+    return {"0": "todos los demás juegos (opción general)", **nombres_instalados(steam)}
 
 
 def usos(steam):

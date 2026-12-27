@@ -51,6 +51,12 @@ Instala y actualiza GE-Proton, Proton-CachyOS y DW-Proton para Steam, ve qué ju
 
 <img src="capturas/proton.png" width="720" alt="App Proton">
 
+### 🖥️ VRR
+Elige cómo se usa el VRR en tu escritorio, actívalo solo al jugar, mira qué juegos lo aprovechan
+y agrega los que no son de Steam (emuladores y otros).
+
+<img src="capturas/vrr.png" width="720" alt="App VRR">
+
 ## 🔄 Actualizar y quitar
 
 Todo desde **Novapp**: busca novedades al abrirse, **Actualizar todo** las instala

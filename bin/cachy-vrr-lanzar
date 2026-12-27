@@ -1,0 +1,4 @@
+#!/bin/sh
+# Se queda abierto mientras dura el juego, para que GameMode sepa cuándo termina (también con Flatpak).
+"$@"
+exit $?

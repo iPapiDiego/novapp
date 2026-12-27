@@ -13,6 +13,8 @@ APPS = {
                      paquetes=["mangohud", "vulkan-tools"]),
     "proton": dict(nombre="Proton", texto="Instala y actualiza GE-Proton, Proton-CachyOS y DW-Proton",
                    paquetes=[]),
+    "vrr": dict(nombre="VRR", texto="Pantalla fluida: VRR en el escritorio y en tus juegos",
+                paquetes=["gamemode", "kscreen"], extra=["bin/cachy-vrr-lanzar"]),
     "luces": dict(nombre="Luces", texto="Colores, efectos y automatizaciones RGB",
                   paquetes=["openrgb", "pacman-contrib"],
                   extra=["bin/cachy-luces-servicio", "bin/cachy-luces-reanudar", "servicios/cachy-luces.service",

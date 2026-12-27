@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=VRR
+Comment=Pantalla fluida en el escritorio y en tus juegos
+Exec=@HOME@/.local/bin/cachy-vrr
+Icon=@HOME@/.local/share/icons/hicolor/scalable/apps/cachy-vrr.svg
+Categories=Settings;Game;

@@ -19,6 +19,10 @@ TRAZOS = {
     "notas": "M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7",
     "izquierda": "M15 5l-7 7 7 7",
     "derecha": "M9 5l7 7-7 7",
+    "pantalla": "M3 5h18v12H3z M8 21h8 M12 17v4",
+    "mando": "M7 7h10a5 5 0 0 1 4 8c-1 3-3 3-5 0H8c-2 3-4 3-5 0a5 5 0 0 1 4-8z M8 10v3 M6.5 11.5h3 M16 11h.01",
+    "copiar": "M9 9h11v11H9z M5 15H4V4h11v1",
+    "bien": "M5 13l4 4 10-10",
     "equis": "M6 6l12 12 M18 6L6 18",
 }
 
