@@ -18,7 +18,8 @@ def archivos(repo, app):
     if app == "launcher": lista.append("cachyapps/__init__.py")
     for parte in partes:
         lista += [os.path.relpath(f, repo) for f in glob.glob(f"{repo}/cachyapps/{parte}/*.py")]
-    return sorted(lista)
+    # el acceso del menú va al final: si aparece antes que su icono, Plasma guarda un «?»
+    return sorted(lista, key=lambda r: (r.startswith("desktop/"), r))
 
 
 def destino(rel, casa=H):
