@@ -1,5 +1,6 @@
 """Copia y quita las apps en la carpeta del usuario (sin root y sin interfaz)."""
 import glob, os, shutil, subprocess, sys, time
+from ..comun import gamemode
 from ..comun.archivos import escribir_json, leer_json
 from .catalogo import APPS, H, icono_menu
 
@@ -63,6 +64,8 @@ def quitar(apps, casa=H):
     for app in apps:
         servicios = APPS.get(app, {}).get("servicios")
         if servicios: subprocess.run(["systemctl", "--user", "disable", "--now", *servicios], capture_output=True)
+        marca = APPS.get(app, {}).get("gamemode")
+        if marca: gamemode.poner(marca, ruta=f"{casa}/.config/gamemode.ini")
         for ruta in registro.get("apps", {}).pop(app, []):
             if os.path.exists(ruta): subprocess.run(["gio", "trash", ruta], capture_output=True)
     escribir_json(f"{casa}/{REGISTRO}", registro)

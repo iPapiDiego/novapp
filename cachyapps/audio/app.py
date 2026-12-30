@@ -8,6 +8,7 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 from ..comun.widgets import Logo
 from .calidad import PaginaCalidad
+from .pagina_envolvente import PaginaEnvolvente
 from .paginas import PaginaEstado, PaginaLatencia
 from .resumen import PaginaResumen
 from .sistema import H
@@ -32,8 +33,9 @@ class Ventana(QWidget):
         self.pag = QStackedWidget()
         self.p_res, self.p_cal = PaginaResumen(), PaginaCalidad(self)
         self.p_lat, self.p_est = PaginaLatencia(self), PaginaEstado()
+        self.p_env = PaginaEnvolvente(self)
         self.navs = []
-        for i, (w, txt) in enumerate(((self.p_res, "Resumen"), (self.p_cal, "Calidad"), (self.p_lat, "Latencia"), (self.p_est, "Estado"))):
+        for i, (w, txt) in enumerate(((self.p_res, "Resumen"), (self.p_cal, "Calidad"), (self.p_env, "Envolvente 7.1"), (self.p_lat, "Latencia"), (self.p_est, "Estado"))):
             self.pag.addWidget(w)
             b = QPushButton(txt); b.setCheckable(True); b.setProperty("nav", True); b.setCursor(Qt.PointingHandCursor)
             b.clicked.connect(lambda _=False, i=i: self.ir(i)); ll.addWidget(b); self.navs.append(b)
@@ -57,6 +59,7 @@ class Ventana(QWidget):
         elif w is self.p_cal: self.p_cal.refrescar()
         elif w is self.p_lat: self.p_lat.refrescar()
         elif w is self.p_est: self.p_est.refrescar()
+        elif w is self.p_env: self.p_env.refrescar()
 
     def refrescar_todo(self):
         self.p_cal.refrescar(); self.p_lat.refrescar(); self.p_est.firma = None; self.tic()

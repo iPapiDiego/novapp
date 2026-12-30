@@ -1,0 +1,13 @@
+[Unit]
+Description=Sonido envolvente 7.1 para audífonos (Novapp)
+After=pipewire.service
+PartOf=pipewire.service
+ConditionPathExists=%h/.config/pipewire/novapp-envolvente.conf
+
+[Service]
+ExecStart=/usr/bin/pipewire -c novapp-envolvente.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=pipewire.service

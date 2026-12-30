@@ -6,7 +6,9 @@ BASE = ["python", "pyside6"]          # lo que necesitan todas
 
 APPS = {
     "audio": dict(nombre="Audio", texto="Calidad, volumen y latencia de tu salida y micrófono",
-                  paquetes=["python-numpy", "libpulse", "pavucontrol"]),
+                  paquetes=["python-numpy", "libpulse", "pavucontrol", "libmysofa"],
+                  extra=["servicios/cachy-audio-envolvente.service", "bin/cachy-audio-juego"],
+                  servicios=["cachy-audio-envolvente.service"], gamemode="cachy-audio-juego"),
     "recursos": dict(nombre="Recursos", texto="CPU, memoria, gráfica, discos, red y procesos en vivo",
                      paquetes=["python-psutil"]),
     "mangohud": dict(nombre="MangoHud", texto="Elige qué ves en pantalla mientras juegas",

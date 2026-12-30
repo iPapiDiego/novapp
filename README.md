@@ -31,6 +31,11 @@ Calidad, volumen y latencia de tus auriculares y tu micrófono, con el sonido en
 
 <img src="capturas/audio.png" width="720" alt="App Audio">
 
+Incluye **envolvente 7.1 virtual** para cualquier audífono: estilo Nítido o Inmersivo, modo para resaltar pasos,
+intensidad, voces y graves ajustables, encendido automático al jugar y prueba de cada dirección.
+
+<img src="capturas/envolvente.png" width="720" alt="Envolvente 7.1">
+
 ### 📊 Recursos
 Procesador, memoria, gráfica, discos, red y programas abiertos, todo de un vistazo.
 

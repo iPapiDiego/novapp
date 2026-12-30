@@ -23,6 +23,8 @@ TRAZOS = {
     "mando": "M7 7h10a5 5 0 0 1 4 8c-1 3-3 3-5 0H8c-2 3-4 3-5 0a5 5 0 0 1 4-8z M8 10v3 M6.5 11.5h3 M16 11h.01",
     "copiar": "M9 9h11v11H9z M5 15H4V4h11v1",
     "bien": "M5 13l4 4 10-10",
+    "audifonos": "M4 15v-3a8 8 0 0 1 16 0v3 M4 14h3v6H5a1 1 0 0 1-1-1z M20 14h-3v6h2a1 1 0 0 0 1-1z",
+    "sonido": "M4 9h4l5-4v14l-5-4H4z M17 9a4 4 0 0 1 0 6",
     "equis": "M6 6l12 12 M18 6L6 18",
 }
 

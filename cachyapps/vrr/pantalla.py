@@ -1,7 +1,8 @@
 """Monitores, modo VRR y lo que pasa al abrir un juego (sin interfaz)."""
-import json, os, shutil, subprocess, time
+import json, subprocess
+from ..comun import gamemode
 
-GAMEMODE = os.path.expanduser("~/.config/gamemode.ini")
+GAMEMODE = gamemode.RUTA
 MODOS = {0: "never", 1: "always", 2: "automatic"}
 
 
@@ -25,27 +26,11 @@ def poner(nombre, modo):
 
 def al_jugar(ruta=GAMEMODE):
     """¿GameMode pone el VRR en «Siempre» al abrir un juego?"""
-    try:
-        with open(ruta) as f:
-            return any(l.startswith("start=") and "vrrpolicy.always" in l for l in f)
-    except OSError:
-        return False
+    return gamemode.tiene("vrrpolicy", ruta)
 
 
 def guardar_al_jugar(activo, escritorio, ruta=GAMEMODE):
-    """Escribe solo sus líneas; respeta el resto. `escritorio` es [(nombre, modo)] al que volver."""
-    try:
-        with open(ruta) as f: lineas = f.read().splitlines()
-        shutil.copy2(ruta, f"{ruta}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    except FileNotFoundError:
-        lineas = []
-    lineas = [l for l in lineas if not (l.startswith(("start=", "end=")) and "vrrpolicy" in l)]
-    if activo:
-        nuevas = [f"start=/usr/bin/kscreen-doctor output.{n}.vrrpolicy.always" for n, _ in escritorio]
-        nuevas += [f"end=/usr/bin/kscreen-doctor output.{n}.vrrpolicy.{MODOS[m]}" for n, m in escritorio]
-        if "[custom]" not in lineas: lineas.append("[custom]")
-        i = lineas.index("[custom]") + 1
-        lineas[i:i] = nuevas
-    os.makedirs(os.path.dirname(ruta), exist_ok=True)
-    with open(ruta + ".tmp", "w") as f: f.write("\n".join(lineas) + "\n")
-    os.replace(ruta + ".tmp", ruta)
+    """`escritorio` es [(nombre, modo)] al que volver al cerrar el juego."""
+    orden = "/usr/bin/kscreen-doctor output.{}.vrrpolicy.{}"
+    gamemode.poner("vrrpolicy", [orden.format(n, "always") for n, _ in escritorio] if activo else [],
+                   [orden.format(n, MODOS[m]) for n, m in escritorio] if activo else [], ruta)

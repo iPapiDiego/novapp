@@ -1,0 +1,7 @@
+#!/usr/bin/python3 -I
+# Lo llama GameMode al abrir y cerrar un juego:  cachy-audio-juego abrir|cerrar
+import os, sys
+sys.path.insert(0, os.path.expanduser("~/.local/share/cachyos-apps"))
+from cachyapps.audio.envolvente import juego
+
+juego(sys.argv[1] if len(sys.argv) > 1 else "")

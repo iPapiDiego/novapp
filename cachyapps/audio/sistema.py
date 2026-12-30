@@ -1,6 +1,7 @@
 """Lectura y cambios de PipeWire (sin interfaz)."""
 import json, os, re, subprocess
 from ..comun.tema import icono
+from . import envolvente
 
 
 H = os.path.expanduser("~")
@@ -77,6 +78,7 @@ def detectar():
             ("salida", "sinks", "get-default-sink", "Salida", "auriculares", "Playback", 192000),
             ("mic", "sources", "get-default-source", "Micrófono", "microfono", "Capture", 96000)):
         nombre = pactl(cual).strip()
+        if nombre == envolvente.SALIDA: nombre = envolvente.salida_real()      # mostrar tu aparato, no el virtual
         x = next((d for d in lista(tipo) if d["name"] == nombre), None)
         if not x: continue
         rates, bits = capacidades(x.get("properties", {}).get("alsa.card", ""), seccion)
